@@ -3,7 +3,8 @@
 Only a bounded head tile owns logits and int64 sorting scratch. Across tiles
 we retain FP32 cumulative probabilities and int16 column indices, never full
 scores, probabilities, int64 indices and prior masks together. The shared
-Top-p search still spans ALL heads; it is not a per-head budget approximation.
+Top-p search spans all heads in the supplied tensor. Dual-device callers pass
+one head shard and preserve that device's own native SOL budget.
 """
 from __future__ import annotations
 import math
@@ -35,7 +36,7 @@ def _unpack_tail(bitmask, prefix, blocks):
     columns = torch.arange(prefix, blocks, device=bitmask.device)
     return (bitmask[..., prefix:blocks, columns // 32] >> columns % 32 & 1).bool()
 
-def bounded_equal_budget_route(qc, kc, threshold, prefix_blocks, *, risk=None, prior_bitmask=None, temperature=2.0, variance_alpha=0.15, minimum_optional=8, minimum_optional_ratio=0.07, maximum_optional_ratio=0.5, prior_logit_bonus=0.02):
+def bounded_equal_budget_route(qc, kc, threshold, prefix_blocks, *, risk=None, prior_bitmask=None, temperature=2.0, variance_alpha=0.15, minimum_optional=8, minimum_optional_ratio=0.07, maximum_optional_ratio=0.5, prior_logit_bonus=0.02, native_optional_nnz=None):
     """Return a route and budget receipt using the reference global Top-p rule.
 
     CDF binary search uses per-row searchsorted rather than allocating a
@@ -82,7 +83,8 @@ def bounded_equal_budget_route(qc, kc, threshold, prefix_blocks, *, risk=None, p
         last = min(bh, first + tile_heads)
         scores = torch.matmul(qflat[first:last, prefix:], kflat[first:last, prefix:].transpose(-2, -1))
         tile_finite.append(torch.isfinite(scores).all())
-        base_optional += ((scores > limits[first:last, prefix:, None]) & optional).sum()
+        if native_optional_nnz is None:
+            base_optional += ((scores > limits[first:last, prefix:, None]) & optional).sum()
         if riskflat is not None and float(variance_alpha) > 0:
             score_mean = scores.mean(-1, keepdim=True)
             score_std = scores.var(-1, keepdim=True, unbiased=False).clamp_min_(1e-08).sqrt_()
@@ -106,6 +108,11 @@ def bounded_equal_budget_route(qc, kc, threshold, prefix_blocks, *, risk=None, p
         cdf[destination].copy_(sorted_probabilities.cumsum(-1).reshape(-1, tail))
         order16[destination].copy_(order.reshape(-1, tail))
         del scores, masked, mean, centered, variance, logits, probabilities, sorted_probabilities, order
+    if native_optional_nnz is not None:
+        native_optional_nnz=int(native_optional_nnz)
+        if not 0 <= native_optional_nnz <= bh * int(available_row.sum().item()):
+            raise ValueError('adaptive native budget is out of range')
+        base_optional.fill_(native_optional_nnz)
     scores_finite = torch.stack(tile_finite).all()
     finite_value, target = torch.stack((scores_finite.to(torch.int64), base_optional)).tolist()
     if not finite_value:
@@ -119,15 +126,20 @@ def bounded_equal_budget_route(qc, kc, threshold, prefix_blocks, *, risk=None, p
     relaxed = target < minimum_sum or target > maximum_sum
     if relaxed:
         minimum, maximum, floor = (torch.zeros_like(available), available.clone(), 0)
-    low, high = (torch.zeros((), device=qc.device), torch.ones((), device=qc.device))
-    for _ in range(20):
-        p = (low + high) * 0.5
-        counts = torch.searchsorted(cdf, p.expand(rows, 1).contiguous()).flatten() + 1
+    from .sol_planner_native import load_optional_planner
+    native_planner=load_optional_planner() if qc.is_cuda else None
+    if native_planner is not None:
+        counts=native_planner.initial_counts(cdf,minimum,maximum,int(target))[0]
+    else:
+        low, high = (torch.zeros((), device=qc.device), torch.ones((), device=qc.device))
+        for _ in range(20):
+            p = (low + high) * 0.5
+            counts = torch.searchsorted(cdf, p.expand(rows, 1).contiguous()).flatten() + 1
+            counts = counts.maximum(minimum).minimum(maximum)
+            below = counts.sum() < base_optional
+            low, high = (torch.where(below, p, low), torch.where(below, high, p))
+        counts = torch.searchsorted(cdf, high.expand(rows, 1).contiguous()).flatten() + 1
         counts = counts.maximum(minimum).minimum(maximum)
-        below = counts.sum() < base_optional
-        low, high = (torch.where(below, p, low), torch.where(below, high, p))
-    counts = torch.searchsorted(cdf, high.expand(rows, 1).contiguous()).flatten() + 1
-    counts = counts.maximum(minimum).minimum(maximum)
     row = torch.arange(rows, device=qc.device)
     for _ in range(tail + 1):
         current = int(counts.sum().item())
@@ -146,18 +158,21 @@ def bounded_equal_budget_route(qc, kc, threshold, prefix_blocks, *, risk=None, p
     else:
         raise RuntimeError('adaptive global count correction did not converge')
     del cdf
-    route = torch.ones((bh, blocks, blocks), device=qc.device, dtype=torch.bool)
-    selected_nnz = torch.zeros((), device=qc.device, dtype=torch.int64)
-    rank = torch.arange(tail, device=qc.device).view(1, 1, tail)
-    for first in range(0, bh, tile_heads):
-        last = min(bh, first + tile_heads)
-        selection = torch.zeros((last - first, tail, tail), device=qc.device, dtype=torch.bool)
-        order = order16[first * tail:last * tail].view(last - first, tail, tail).long()
-        selection.scatter_(-1, order, rank < counts[first * tail:last * tail].view(last - first, tail, 1))
-        selection &= optional
-        selected_nnz += selection.sum(dtype=torch.int32)
-        route[first:last, prefix:, prefix:] = selection | ~optional
-        del selection, order
+    if native_planner is not None:
+        route,selected_nnz=native_planner.build_route(order16,counts,bh,blocks,prefix)
+    else:
+        route = torch.ones((bh, blocks, blocks), device=qc.device, dtype=torch.bool)
+        selected_nnz = torch.zeros((), device=qc.device, dtype=torch.int64)
+        rank = torch.arange(tail, device=qc.device).view(1, 1, tail)
+        for first in range(0, bh, tile_heads):
+            last = min(bh, first + tile_heads)
+            selection = torch.zeros((last - first, tail, tail), device=qc.device, dtype=torch.bool)
+            order = order16[first * tail:last * tail].view(last - first, tail, tail).long()
+            selection.scatter_(-1, order, rank < counts[first * tail:last * tail].view(last - first, tail, 1))
+            selection &= optional
+            selected_nnz += selection.sum(dtype=torch.int32)
+            route[first:last, prefix:, prefix:] = selection | ~optional
+            del selection, order
     forced_count, selected_count = torch.stack(((~optional).sum(), selected_nnz)).tolist()
     base_nnz = bh * (blocks * blocks - tail * tail + forced_count) + target
     if selected_count != target:

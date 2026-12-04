@@ -44,11 +44,12 @@ class HostStagingPlan:
     pinned_limit_bytes: int
     margin_bytes: int
     reason: str
+    attention_extra_bytes: int = 0
 
 def _reserve(memory: DeviceMemory) -> int:
     return max(256 * MIB, int(memory.total_bytes * 0.06))
 
-def _best_partition(total_units: int, unit_alignment: int, primary: DeviceMemory, secondary: DeviceMemory, primary_fixed: int, secondary_fixed: int, primary_per_unit: int, secondary_per_unit: int, *, minimum_units: int, primary_preparation: tuple[int, int] | None=None, fixed_primary_units=None) -> ParallelPlan:
+def _best_partition(total_units: int, unit_alignment: int, primary: DeviceMemory, secondary: DeviceMemory, primary_fixed: int, secondary_fixed: int, primary_per_unit: int, secondary_per_unit: int, *, minimum_units: int, primary_preparation: tuple[int, int] | None=None, fixed_primary_units=None, cost_ms_per_unit=None, cost_ms_fixed=None) -> ParallelPlan:
     primary_reserve = _reserve(primary)
     secondary_reserve = _reserve(secondary)
     candidates = []
@@ -79,9 +80,16 @@ def _best_partition(total_units: int, unit_alignment: int, primary: DeviceMemory
             return ParallelPlan(False, nearest[4], nearest[5], nearest[6], nearest[7], primary_reserve, secondary_reserve, nearest[8], nearest[9], 'no-two-device-capacity')
         return ParallelPlan(False, 0, 0, 0, 0, primary_reserve, secondary_reserve, primary.free_bytes - primary_reserve - primary_fixed, secondary.free_bytes - secondary_reserve - secondary_fixed, 'no-two-device-capacity')
     best = min(candidates)
-    return ParallelPlan(True, best[4], best[5], best[6], best[7], primary_reserve, secondary_reserve, best[8], best[9], 'balanced-live-capacity' if best[4] == best[5] else 'capacity-shifted')
+    timed = False
+    if cost_ms_per_unit is not None:
+        from .dual_time_balance import predicted_ms, validated_costs, MINIMUM_GAIN
+        costs = validated_costs(cost_ms_per_unit,cost_ms_fixed)
+        preferred = min(candidates,key=lambda c:(predicted_ms(c[4],total_units,*costs),c[:4]))
+        if preferred[4]!=best[4] and predicted_ms(preferred[4],total_units,*costs)<=predicted_ms(best[4],total_units,*costs)*(1-MINIMUM_GAIN):
+            best=preferred;timed=True
+    return ParallelPlan(True, best[4], best[5], best[6], best[7], primary_reserve, secondary_reserve, best[8], best[9], 'timed-live-capacity' if timed else 'balanced-live-capacity' if best[4] == best[5] else 'capacity-shifted')
 
-def plan_attention_heads(tokens: int, query_chunk: int, primary: DeviceMemory, secondary: DeviceMemory, *, heads: int=56, head_dim: int=128, hidden: int=5376, sol_route: bool=False, pipeline_slots: int=2, minimum_heads: int=19, rope_table_elements_per_token: int=192, audio_rows: int=0, audio_key_chunk: int=1024, audio_query_chunk: int=512, primary_decode_extra_bytes: int=0, fixed_primary_heads=None, primary_qkv_preallocated=False) -> ParallelPlan:
+def plan_attention_heads(tokens: int, query_chunk: int, primary: DeviceMemory, secondary: DeviceMemory, *, heads: int=56, head_dim: int=128, hidden: int=5376, sol_route: bool=False, pipeline_slots: int=2, minimum_heads: int=19, rope_table_elements_per_token: int=192, audio_rows: int=0, audio_key_chunk: int=1024, audio_query_chunk: int=512, primary_decode_extra_bytes: int=0, fixed_primary_heads=None, primary_qkv_preallocated=False, cost_ms_per_head=None, cost_ms_fixed=None) -> ParallelPlan:
     """Plan a head split from current memory rather than nominal card size."""
     if tokens <= 0 or query_chunk <= 0:
         raise ValueError('tokens and query_chunk must be positive')
@@ -139,7 +147,7 @@ def plan_attention_heads(tokens: int, query_chunk: int, primary: DeviceMemory, s
             primary_preparation = (primary_fixed, primary_per_head - qkv_per_head)
             primary_fixed -= heads * qkv_weight_per_head
         # Acquired QKV stays live during weight preparation: retain that overlap.
-    return _best_partition(heads, 1, primary, secondary, primary_fixed, secondary_fixed, primary_per_head, secondary_per_head, minimum_units=minimum_heads, primary_preparation=primary_preparation, fixed_primary_units=fixed_primary_heads)
+    return _best_partition(heads, 1, primary, secondary, primary_fixed, secondary_fixed, primary_per_head, secondary_per_head, minimum_units=minimum_heads, primary_preparation=primary_preparation, fixed_primary_units=fixed_primary_heads, cost_ms_per_unit=cost_ms_per_head,cost_ms_fixed=cost_ms_fixed)
 
 def plan_mlp_channels(tokens: int, chunk_tokens: int, primary: DeviceMemory, secondary: DeviceMemory, *, intermediate: int=14336, hidden: int=5376, alignment: int=256, pipeline_slots: int=3, minimum_channels: int=5376) -> ParallelPlan:
     """Plan SwiGLU intermediate channels with FP8 storage and FP16 compute."""
@@ -160,7 +168,7 @@ def plan_mlp_channels(tokens: int, chunk_tokens: int, primary: DeviceMemory, sec
     secondary_fixed = chunk_tokens * hidden * 2 + output_slots
     return _best_partition(intermediate, alignment, primary, secondary, primary_fixed, secondary_fixed, per_channel, per_channel, minimum_units=minimum_channels)
 
-def plan_host_staging(tokens: int, query_chunk: int, host: HostMemory, attention: ParallelPlan, mlp: ParallelPlan, *, hidden: int=5376, head_dim: int=128, mlp_chunk_tokens: int=640, sol_route: bool=False, preferred_input_chunk: int=8192, minimum_input_chunk: int=1024, rope_table_elements_per_token: int=192, use_attention: bool=True, use_mlp: bool=True, attention_slot_options: tuple[int, ...]=(2,), mlp_slot_options: tuple[int, ...]=(3, 2)) -> HostStagingPlan:
+def plan_host_staging(tokens: int, query_chunk: int, host: HostMemory, attention: ParallelPlan, mlp: ParallelPlan, *, hidden: int=5376, head_dim: int=128, mlp_chunk_tokens: int=640, sol_route: bool=False, preferred_input_chunk: int=8192, minimum_input_chunk: int=1024, rope_table_elements_per_token: int=192, use_attention: bool=True, use_mlp: bool=True, attention_slot_options: tuple[int, ...]=(2,), mlp_slot_options: tuple[int, ...]=(3, 2), attention_extra_host_bytes: int=0) -> HostStagingPlan:
     """Plan a bounded pinned pool for host-staged cross-device transfers.
 
     The host already owns compressed checkpoint pages.  This estimate covers
@@ -174,6 +182,7 @@ def plan_host_staging(tokens: int, query_chunk: int, host: HostMemory, attention
         raise ValueError('invalid input chunk range')
     if rope_table_elements_per_token < 0:
         raise ValueError('invalid RoPE staging geometry')
+    if int(attention_extra_host_bytes)<0:raise ValueError('negative attention checkpoint bytes')
     if use_attention and (not attention_slot_options or any((int(value) <= 0 for value in attention_slot_options))):
         raise ValueError('invalid attention slot options')
     if use_mlp and (not mlp_slot_options or any((int(value) < 2 for value in mlp_slot_options))):
@@ -213,9 +222,9 @@ def plan_host_staging(tokens: int, query_chunk: int, host: HostMemory, attention
                 mlp_stage = mlp_slots * mlp_chunk_tokens * hidden * (2 + 2) if use_mlp else 0
                 rope_stage = input_chunk * rope_table_elements_per_token * 4 if use_attention else 0
                 staged_raw = max(staged_weight, rope_stage)
-                required = max(activation + partials, mlp_stage) + staged_raw + route_buffer
+                required = max(activation + partials, mlp_stage) + staged_raw + route_buffer + (int(attention_extra_host_bytes) if use_attention else 0)
                 margin = usable - required
                 if margin >= 0 and required <= pinned_limit:
                     reason = 'preferred-pipeline' if attention_slots == attention_candidates[0] and mlp_slots == mlp_candidates[0] and (input_chunk == min(tokens, preferred_input_chunk)) else 'reduced-host-staging'
-                    return HostStagingPlan(True, input_chunk, attention_slots, mlp_slots, required, reserve, pinned_limit, margin, reason)
+                    return HostStagingPlan(True, input_chunk, attention_slots, mlp_slots, required, reserve, pinned_limit, margin, reason,int(attention_extra_host_bytes) if use_attention else 0)
     return HostStagingPlan(False, 0, 0, 0, 0, reserve, pinned_limit, usable, 'insufficient-host-staging')

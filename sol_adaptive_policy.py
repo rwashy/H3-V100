@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import logging
 import math
+import sys
+import threading
 import torch
 from .sol_adaptive_budget import bounded_equal_budget_route, planner_memory_bytes
 from .sol_native import _build_route
@@ -12,6 +14,20 @@ POLICY_KEY = 'v100_h3_sol_adaptive_budget_policy'
 POLICY_TAG = 'equal-nnz-t2-risk-a15-floor-r07-hyst-b02-bounded-v1'
 MAX_TOKENS = 112853
 RESERVE_BYTES = 576 * 2 ** 20
+
+def _may_retain_route_history(device):
+    """Async graph allocations must never escape a transformer block.
+
+    Main-card calibration/fallback shares this builder with the dual owners.
+    A route bitmask kept for the next block can otherwise be destroyed while
+    another allocation graph owns the thread, causing a native allocator crash.
+    Keep temporal history only on the ordinary allocator; route math is intact.
+    """
+    if getattr(device,'type',None)!='cuda':return True
+    if str(torch.cuda.get_allocator_backend()).lower()=='cudamallocasync':return False
+    prefetch=sys.modules.get('comfy.model_prefetch')
+    graph=getattr(prefetch,'MALLOC_GRAPHS',{}).get(threading.get_ident())
+    return not bool(getattr(graph,'_comfy_active',False))
 
 @dataclass
 class AdaptiveBudgetState:
@@ -69,7 +85,8 @@ class AdaptiveBudgetState:
         history_step = None
         prior = None
         bitmask_bytes = int(q.shape[0]) * int(q.shape[1]) * blocks * math.ceil(blocks / 32) * 4
-        history_allowed = 50 * bitmask_bytes <= self.history_limit_mib * 2 ** 20
+        history_allowed = (_may_retain_route_history(q.device)
+            and 50 * bitmask_bytes <= self.history_limit_mib * 2 ** 20)
         if not history_allowed:
             self.release_history()
         elif isinstance(route_context, dict):

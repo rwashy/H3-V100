@@ -108,6 +108,9 @@ def _release_adaptive_route_history(route_policy):
     release = getattr(route_policy.get('state'), 'release_history', None)
     if callable(release):
         release()
+    controller=route_policy.get('dual_controller')
+    release=getattr(controller,'release_history',None)
+    if callable(release):release()
 
 def _stability_policy(transformer_options, tokens=None):
     value = transformer_options.get(STABILITY_POLICY_KEY)
@@ -192,8 +195,8 @@ def dual_high_level_route(state, transformer_options, tokens):
 
     Calls already proven exact may move to the dual adapter. Calibration stays
     on Sol's validated primary-device owner because it depends on projected
-    Q/K/V and native timing. Once base Sol is admitted and no alternate route
-    policy owns its metadata, sparse work may be split by the dual adapter.
+    Q/K/V and native timing. After admission, sparse work may be split when
+    no alternate policy owns its metadata, or the policy supports head shards.
     This performs no CUDA allocation or device probe.
     """
     if not isinstance(state, HardSparseSpeedState):
@@ -250,7 +253,7 @@ def dual_high_level_route(state, transformer_options, tokens):
     if any((admission.get('status') == 'calibrating' or int(admission.get('calibration_step', -1)) == int(state.current_step) for admission in matching)):
         return (DUAL_ROUTE_SOL, 'sol-calibration-owner')
     if any((bool(admission.get('admitted', False)) for admission in matching)):
-        if route_policy is None:
+        if route_policy is None or route_policy.get('dual_head_local',False):
             return (DUAL_ROUTE_SOL_SPARSE, 'sol-sparse-dual')
         return (DUAL_ROUTE_SOL, 'sol-sparse-policy-owner')
     if all((admission.get('status') in ('ready', 'failed') for admission in matching)):

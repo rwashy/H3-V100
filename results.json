@@ -1,0 +1,197 @@
+{
+  "measurements": [
+    {
+      "variant": "公开 v2.0.3",
+      "core": "0.38.2",
+      "stage7": {
+        "s": 440.09122729999945,
+        "peak_mib": [
+          15212,
+          2176
+        ]
+      },
+      "stage2": {
+        "s": 1000.6328189000487,
+        "peak_mib": [
+          15692,
+          5376
+        ]
+      },
+      "conditioning": {
+        "s": 171.76703729992732,
+        "peak_mib": [
+          15212,
+          672
+        ]
+      },
+      "video_decode": {
+        "s": 171.15177710005082,
+        "peak_mib": [
+          9849,
+          672
+        ]
+      },
+      "audio_decode": {
+        "s": 3.8922437999863178,
+        "peak_mib": [
+          3897,
+          672
+        ]
+      },
+      "total_s": 1815.8795936000533,
+      "total_peak_mib": [
+        15692,
+        5376
+      ],
+      "video_route": "native"
+    },
+    {
+      "variant": "冻结版，共同环境",
+      "core": "0.38.2",
+      "stage7": {
+        "s": 403.084893300198,
+        "peak_mib": [
+          14782,
+          2208
+        ]
+      },
+      "stage2": {
+        "s": 917.4590007998049,
+        "peak_mib": [
+          16183,
+          5408
+        ]
+      },
+      "conditioning": {
+        "s": 163.96724329981953,
+        "peak_mib": [
+          15198,
+          704
+        ]
+      },
+      "video_decode": {
+        "s": 170.72730999998748,
+        "peak_mib": [
+          9263,
+          704
+        ]
+      },
+      "audio_decode": {
+        "s": 3.7334144001360983,
+        "peak_mib": [
+          3279,
+          704
+        ]
+      },
+      "total_s": 1687.852757600136,
+      "total_peak_mib": [
+        16183,
+        5408
+      ],
+      "video_route": "native fallback"
+    },
+    {
+      "variant": "冻结版，当前环境",
+      "core": "0.46.4",
+      "stage7": {
+        "s": 401.79802570003085,
+        "peak_mib": [
+          14335,
+          5512
+        ]
+      },
+      "stage2": {
+        "s": 944.8129096999764,
+        "peak_mib": [
+          15287,
+          5512
+        ]
+      },
+      "conditioning": {
+        "s": 165.8460144000128,
+        "peak_mib": [
+          15183,
+          5512
+        ]
+      },
+      "video_decode": {
+        "s": 102.85830569989048,
+        "peak_mib": [
+          9263,
+          6760
+        ]
+      },
+      "audio_decode": {
+        "s": 3.6348068001680076,
+        "peak_mib": [
+          3407,
+          776
+        ]
+      },
+      "total_s": 1647.23574439995,
+      "total_peak_mib": [
+        15287,
+        6760
+      ],
+      "video_route": "Final + Auto"
+    }
+  ],
+  "compared_to_public": {
+    "frozen": {
+      "seconds_saved": 128.02683599991724,
+      "reduction_pct": 7.050403366563471,
+      "speed_ratio": 1.0758518984688874,
+      "sampling_seconds_saved": 120.18015210004523,
+      "sampling_reduction_pct": 8.34164963214322,
+      "video_decode_seconds_saved": 0.4244671000633389,
+      "conditioning_seconds_saved": 7.799794000107795
+    },
+    "frozen_daily": {
+      "seconds_saved": 168.64384920010343,
+      "reduction_pct": 9.287171340791396,
+      "speed_ratio": 1.1023799111775203,
+      "sampling_seconds_saved": 94.11311080004089,
+      "sampling_reduction_pct": 6.532348165373304,
+      "video_decode_seconds_saved": 68.29347140016034,
+      "conditioning_seconds_saved": 5.921022899914533
+    }
+  },
+  "encoded_quality": {
+    "frozen": {
+      "ssim": 0.987207,
+      "worst_frame": 74,
+      "worst_ssim": 0.982483,
+      "pcm_corr": 0.9404861394431159,
+      "pcm_relative_rmse": 0.3450977119569951,
+      "playback_equal": true,
+      "pcm_rms": 0.0010363448149240046,
+      "reference_pcm_rms": 0.0010353900662089552
+    },
+    "frozen_daily": {
+      "ssim": 0.984438,
+      "worst_frame": 22,
+      "worst_ssim": 0.98134,
+      "pcm_corr": 0.9387332086723575,
+      "pcm_relative_rmse": 0.35183322670429945,
+      "playback_equal": true,
+      "pcm_rms": 0.0010455594598029834,
+      "reference_pcm_rms": 0.0010353900662089552
+    },
+    "v203_repeat": {
+      "ssim": 0.987161,
+      "worst_frame": 74,
+      "worst_ssim": 0.980775,
+      "pcm_corr": 0.9388808789544099,
+      "pcm_relative_rmse": 0.3497159106204217,
+      "playback_equal": true,
+      "pcm_rms": 0.0010363077580688078,
+      "reference_pcm_rms": 0.0010353900662089552
+    }
+  },
+  "current_environment_hot_video_clips": [
+    [
+      4,
+      3
+    ]
+  ]
+}

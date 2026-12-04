@@ -3,6 +3,7 @@ import logging
 import math
 import types
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import torch
 from . import mlp_native
 from .native_dynamic_vbar import CONTROLLER_KEY
@@ -15,6 +16,8 @@ PATCH_MARKER = '_v100_tokenwise_chunking'
 ORIGINAL_FORWARD_ATTR = '_v100_tokenwise_original_forward'
 OPTION_KEY = 'v100_mlp_chunk_tokens'
 ADAPTIVE_KEY = 'v100_mlp_adaptive'
+BOUNDED_FULL_KEY = 'v100_mlp_bounded_full'
+INSIDE_TILED_BLOCK = ContextVar('h3_mlp_inside_tiled_block', default=False)
 CACHE_TRIM_KEY = 'v100_mlp_cache_trim'
 CACHE_TRIM_THRESHOLD_KEY = 'v100_mlp_cache_trim_threshold_mb'
 QKV_CHUNKING_KEY = 'v100_h3_qkv_chunking'
@@ -29,6 +32,7 @@ _SWIGLU_FC2_SCALE = 16.0
 CONTROLLER_ATTR = '_h3_v100_dynamic_vbar_policy'
 _UPGRADE_STABLE_CALLS = 3
 _UPGRADE_BUDGET_MARGIN_TOKENS = 1024
+_NATIVE_CHUNK_CAP = 8448
 _MLP_WEIGHT_PAIR_DRIVER_FLOOR_MIB = 1024
 _FP8_MLP_WEIGHT_PAIR_SAFETY_RATIO = 1.1
 _weight_pair_fallback_reported = set()
@@ -73,8 +77,9 @@ def _call_mlp(module, original_forward, x, transformer_options, block_index, pre
             gate, value = up.chunk(2, dim=-1)
             scaled_value = value * (1.0 / _SWIGLU_BRANCH_SCALE)
             swiglu = torch.nn.functional.silu(gate).mul_(scaled_value)
-            del scaled_value
+            del gate, value, scaled_value
             swiglu.mul_(1.0 / _SWIGLU_FC2_SCALE)
+        del up
         if prepared_weights is None:
             projected = module.fc2(swiglu)
         else:
@@ -135,8 +140,8 @@ def _mlp_weight_pair_driver_target_bytes(module, transformer_options):
     target = math.ceil(estimated_peak * _FP8_MLP_WEIGHT_PAIR_SAFETY_RATIO)
     return math.ceil(target / mib) * mib
 
-def _request_fp8_mlp_pair_headroom(module, device, transformer_options, *, snapshot=None):
-    """Try one exact allocator reclaim before an FP8 pair floor bypass."""
+def _request_fp8_mlp_pair_headroom(module, device, transformer_options, *, snapshot=None, allow_vbar_release=True):
+    """Recover the FP8 pair budget, then admit against measured driver headroom."""
     target = _mlp_weight_pair_driver_target_bytes(module, transformer_options)
     if snapshot is None:
         snapshot = _runtime_memory_snapshot(device)
@@ -147,9 +152,21 @@ def _request_fp8_mlp_pair_headroom(module, device, transformer_options, *, snaps
         return {'requested': False, 'performed': False, 'satisfied': True, 'before': snapshot, 'after': snapshot, 'target_free_bytes': target, 'reason': 'enough-driver-free'}
     deficit = target - free_bytes
     reclaimable_bytes = int(snapshot.get('reclaimable_bytes', max(0, int(snapshot.get('reserved_bytes', 0)) - int(snapshot.get('allocated_bytes', 0)))))
-    if reclaimable_bytes < deficit:
+    can_release = allow_vbar_release and callable(getattr(transformer_options.get(CONTROLLER_KEY), 'release_unpinned', None))
+    if reclaimable_bytes < deficit and not can_release:
         return {'requested': False, 'performed': False, 'satisfied': False, 'before': snapshot, 'after': snapshot, 'target_free_bytes': target, 'reason': 'insufficient-reclaimable-deficit'}
-    result = request_cuda_headroom(device, transformer_options, reason='mlp-weight-pair', required_free_bytes=target, snapshot=snapshot, honor_cooldown=True, minimum_reclaimable_mib=max(1, math.ceil(deficit / 1024 ** 2)), demand_bypass_cooldown=True, allow_vbar_release=False)
+    try:
+        result = request_cuda_headroom(
+            device, transformer_options, reason='mlp-weight-pair', required_free_bytes=target,
+            snapshot=snapshot, minimum_reclaimable_mib=max(1, math.ceil(deficit / 1024**2)),
+            allow_vbar_release=can_release)
+    except (RuntimeError, MemoryError) as exc:
+        oom = isinstance(exc, (torch.cuda.OutOfMemoryError, MemoryError)) or any(
+            text in str(exc).lower() for text in ('out of memory', 'cuda_error_out_of_memory', 'cuda error: memory allocation'))
+        if not can_release or not oom:
+            raise
+        after = _runtime_memory_snapshot(device)
+        result = {'performed': False, 'satisfied': after['free_bytes'] >= target, 'before': snapshot, 'after': after, 'target_free_bytes': target, 'reason': 'pair-reclaim-allocation-error'}
     result['requested'] = True
     return result
 
@@ -163,13 +180,15 @@ def _pressure_limit(options, device, tokens, proposed):
     state = options.get(RUNTIME_KEY, {})
     return min(proposed, state.get('mlp_pressure_caps', {}).get(_pressure_key(device, tokens), proposed))
 
-def _record_chunk_pressure(options, device, tokens, rows):
+def _record_chunk_pressure(options, device, tokens, rows, *, fallback_rows=None):
     if rows < 640:
         return
     state = _runtime_state(options)
     caps = state.setdefault('mlp_pressure_caps', {})
     key = _pressure_key(device, tokens)
     cap = max(640, rows // 2 // 256 * 256)
+    if fallback_rows is not None:
+        cap = min(cap, fallback_rows)
     caps[key] = min(caps.get(key, rows), cap)
 
 def _call_mlp_chunk(module, original_forward, x, options, block_index, sequence_tokens=None, **kwargs):
@@ -226,7 +245,7 @@ def _balanced_chunk_tokens(tokens, target, alignment=256, minimum=640):
         chunks += 1
     return minimum
 
-def _select_chunk_tokens(tokens, x, module, experimental_fp16=False, native_headroom_policy=False, runtime_memory=None):
+def _select_chunk_tokens(tokens, x, module, experimental_fp16=False, native_headroom_policy=False, runtime_memory=None, compact_full=False):
     """Budget an H3 MLP call before the quantized fc1 allocation occurs."""
     device = x.device
     if device.type != 'cuda':
@@ -272,10 +291,33 @@ def _select_chunk_tokens(tokens, x, module, experimental_fp16=False, native_head
         selected = next((value for value in candidates if value <= target), minimum)
         reason = 'measured_full_limit' if tokens > hard_full_limit else 'runtime_memory_budget'
     details = {'driver_free_mib': free_bytes / mib, 'reusable_cache_mib': reusable_cache_bytes / mib, 'credited_cache_mib': credited_cache_bytes / mib, 'cache_credit_allowed': cache_credit_allowed, 'effective_mib': effective_bytes / mib, 'allocator_effective_mib': allocator_effective_bytes / mib, 'activation_usable_mib': activation_usable_bytes / mib, 'safety_mib': safety_bytes / mib, 'transfer_reserve_mib': transfer_reserve_bytes / mib, 'estimated_full_mib': tokens * bytes_per_token / mib, 'persistent_output_mib': persistent_output_bytes / mib, 'chunk_scratch_mib_per_token': chunk_scratch_bytes_per_token / mib, 'budget_tokens': budget_tokens, 'hard_full_limit': hard_full_limit, 'selection_cap': hard_full_limit}
+    if compact_full and selected < tokens:
+        details['fallback_chunk_tokens'] = selected
+        return (tokens, 'compact_activation_full', details)
     return (selected, reason, details)
 
 def _runtime_memory_snapshot(device):
     return memory_snapshot(device)
+
+def _compact_full_fits(x, module, memory, baseline_rows=0):
+    """Bound the peak live activation bytes of one scaled FP16 MLP call."""
+    rows, hidden = x.shape
+    up = getattr(module.fc1, 'out_features', 0)
+    out = getattr(module.fc2, 'out_features', 0)
+    if min(up, out) <= 0:
+        return False
+    # FC1 input + output, eager SwiGLU (including its two half-width
+    # temporaries), and FC2/FP32 store. The caller already owns x.
+    per_row = max(2 * (hidden + up), 4 * up, up + 6 * out)
+    peak = rows * per_row
+    extra = max(0, rows - baseline_rows) * per_row
+    mib = 1024 ** 2
+    # Limit trials to small activations even when a long graph has ample
+    # cache. A fixed tile already requires its own working set. Budget the
+    # extra rows above that baseline, retaining driver room and an OOM retry.
+    reserve = min(128 * mib, extra) if baseline_rows else 128 * mib
+    return (peak <= min(memory['total_bytes'] // 32, 512 * mib)
+            and memory['free_bytes'] >= extra + reserve)
 
 def _mlp_step_key(transformer_options, block_index):
     """Return one stable key for every block in a denoising step."""
@@ -312,16 +354,23 @@ def _make_forward(original_forward, block_index, transformer_options, expected_d
             if controller is not expected_dynamic_vbar_controller:
                 raise RuntimeError(f'H3 native Dynamic VBAR policy binding was lost before MLP block {block_index}.')
         adaptive = bool(transformer_options.get(ADAPTIVE_KEY, False))
+        full_tokens = int(x.shape[0]) if x.ndim else 0
+        fixed_rows = max(0, int(transformer_options.get(OPTION_KEY, 0)))
+        compact_full = ((adaptive or transformer_options.get(BOUNDED_FULL_KEY, False))
+                        and x.is_cuda and x.ndim == 2 and 640 < full_tokens <= _NATIVE_CHUNK_CAP
+                        and not torch.is_grad_enabled() and not INSIDE_TILED_BLOCK.get()
+                        and transformer_options.get(SCALED_FP16_SWIGLU_KEY, False)
+                        and _compact_full_fits(x, self, runtime_memory, 0 if adaptive else fixed_rows))
         details = {}
         if adaptive:
             selections = transformer_options.setdefault('v100_mlp_auto_selections', {})
             experimental_fp16 = bool(transformer_options.get(EXPERIMENTAL_FP16_KEY, False))
             scaled_fp16_swiglu = bool(transformer_options.get(SCALED_FP16_SWIGLU_KEY, False))
             selection_key = (x.device.type, x.device.index, int(x.shape[0]), experimental_fp16, scaled_fp16_swiglu)
-            selected, reason, details = _select_chunk_tokens(int(x.shape[0]), x, self, experimental_fp16, native_headroom_policy=controller is not None, runtime_memory=runtime_memory)
+            selected, reason, details = _select_chunk_tokens(full_tokens, x, self, experimental_fp16, native_headroom_policy=controller is not None, runtime_memory=runtime_memory, compact_full=compact_full)
             selected = _pressure_limit(transformer_options, x.device, int(x.shape[0]), selected)
-            if controller is not None and selected > 8448:
-                selected = _balanced_chunk_tokens(int(x.shape[0]), 8448, alignment=256, minimum=640)
+            if controller is not None and selected > _NATIVE_CHUNK_CAP:
+                selected = _balanced_chunk_tokens(int(x.shape[0]), _NATIVE_CHUNK_CAP, alignment=256, minimum=640)
                 reason = 'native_dynamic_vbar_correctness_cap'
             previous_selected = selections.get(selection_key)
             step_key = _mlp_step_key(transformer_options, block_index)
@@ -341,7 +390,7 @@ def _make_forward(original_forward, block_index, transformer_options, expected_d
                 upgrade_state['candidate'] = None
                 upgrade_state['stable_calls'] = 0
             else:
-                budget_has_margin = bool(details and details['budget_tokens'] >= selected + _UPGRADE_BUDGET_MARGIN_TOKENS)
+                budget_has_margin = compact_full or bool(details and details['budget_tokens'] >= selected + _UPGRADE_BUDGET_MARGIN_TOKENS)
                 if budget_has_margin:
                     if upgrade_state['candidate'] == selected:
                         upgrade_state['stable_calls'] += 1
@@ -360,8 +409,24 @@ def _make_forward(original_forward, block_index, transformer_options, expected_d
             step_freezes[selection_key] = {'step_key': step_key, 'chunk_tokens': int(applied)}
             chunk_tokens = selections[selection_key]
         else:
-            chunk_tokens = max(0, int(transformer_options.get(OPTION_KEY, 0)))
-        full_tokens = int(x.shape[0]) if x.ndim > 0 else 0
+            chunk_tokens = fixed_rows
+            if transformer_options.get(BOUNDED_FULL_KEY, False):
+                details['fallback_chunk_tokens'] = chunk_tokens
+                chunk_tokens = _pressure_limit(transformer_options, x.device, full_tokens,
+                                               full_tokens if compact_full else chunk_tokens)
+        if compact_full and chunk_tokens >= full_tokens:
+            try:
+                with owned_casts((self.fc1, self.fc2), x.device, transformer_options):
+                    return _call_mlp(self, original_forward, x, transformer_options, block_index)
+            except torch.cuda.OutOfMemoryError:
+                pass
+            # Release the failed call frame before allocating smaller tiles.
+            fallback = details.get('fallback_chunk_tokens', chunk_tokens)
+            _record_chunk_pressure(transformer_options, x.device, full_tokens, full_tokens, fallback_rows=fallback)
+            chunk_tokens = _pressure_limit(transformer_options, x.device, full_tokens, fallback)
+            if adaptive:
+                selections[selection_key] = chunk_tokens
+                step_freezes[selection_key]['chunk_tokens'] = chunk_tokens
         if chunk_tokens == 0 or x.ndim != 2 or x.shape[0] <= chunk_tokens:
             return _call_mlp(self, original_forward, x, transformer_options, block_index)
         tokens = int(x.shape[0])

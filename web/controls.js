@@ -1,6 +1,6 @@
 import { app } from "../../../scripts/app.js";
 
-const ORDER = ["attention_backend", "sol_quality_profile", "sol_tau", "easycache_mode", "dual_gpu", "dual_gpu_secondary"];
+const ORDER = ["attention_backend", "sol_quality_profile", "sol_tau", "easycache_mode", "dual_gpu", "dual_gpu_secondary", "fp8_fast_output", "fp8_fast_merged_output"];
 const LEGACY = [
     "mixed_precision", "attention_backend", "sol_tau", "sol_start_percent", "sol_end_percent",
     "long_projection_reuse", "sol_topk_tail_blocks", "sol_min_tokens", "sol_minimum_gain_percent",
@@ -9,10 +9,10 @@ const LEGACY = [
     "easycache_end_percent", "easycache_video_storage", "easycache_memory_limit_mib", "easycache_save_report",
     "sol_quality_profile", "easycache_quality_profile", "sol_adaptive_budget", "dual_gpu", "dual_gpu_secondary",
 ];
-const DEFAULTS = ["Flash", "quality", 1.0, "Off", false, "auto"];
+const DEFAULTS = ["Flash", "quality", 1.0, "Off", false, "auto", false, true];
 const LABELS = {attention_backend: "Backend", sol_quality_profile: "SOL_Quality",
     sol_tau: "SOL_Tau", easycache_mode: "EasyCache", dual_gpu: "Dual_GPU",
-    dual_gpu_secondary: "Dual_GPU_ID"};
+    dual_gpu_secondary: "Dual_GPU_ID", fp8_fast_output: "FP8 fast output", fp8_fast_merged_output: "FP8 LoRA fast output"};
 const PRESETS = {quality: 1.0, speed: 2.0, ultra: 2.5};
 const NODE = "H3V100Optimize";
 const backend = value => ({flash_attn: "Flash", sol_attn: "SOL"})[value] ?? value;
@@ -34,8 +34,8 @@ function migrate(info) {
         next[4] = old.dual_gpu === true;
         return {...info, widgets_values: next};
     }
-    if (values.length === ORDER.length) {
-        const next = [...values];
+    if (values.length >= 6 && values.length <= ORDER.length) {
+        const next = ORDER.map((_, i) => values[i] ?? DEFAULTS[i]);
         next[0] = backend(next[0]);
         next[3] = cacheMode(next[3]);
         return {...info, widgets_values: next};
@@ -72,6 +72,7 @@ app.registerExtension({
             const sol = widget("attention_backend")?.value === "SOL";
             hide(widget("sol_tau"), !sol || widget("sol_quality_profile")?.value !== "manual");
             hide(widget("dual_gpu_secondary"), widget("dual_gpu")?.value !== true);
+            hide(widget("fp8_fast_merged_output"), widget("dual_gpu")?.value !== true);
             node.setSize?.(node.computeSize());
             node.graph?.setDirtyCanvas(true, true);
         };

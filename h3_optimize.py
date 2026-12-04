@@ -1,7 +1,7 @@
 """Validated MiniMax H3 optimization profile for NVIDIA V100 / SM70."""
 import torch
 from .native_dynamic_vbar import NativeDynamicVBARPolicy, CONTROLLER_KEY
-from .weight_profile import FP8_E4M3_PROFILE, INT8_CONVROT_PROFILE, WEIGHT_PROFILE_OPTION_KEY, detect_h3_weight_profile
+from .weight_profile import FP8_E4M3_PROFILE, INT8_CONVROT_PROFILE, W6A8_PROFILE, WEIGHT_PROFILE_OPTION_KEY, detect_h3_weight_profile
 from .phase_model_release import PriorStageDynamicModelReleaser, install_load_phase_guard, mark_phase_managed
 from .flash_attention import V100FlashAttention
 from .h3_mixed_precision import H3V100MixedPrecision, PROJECTION_WEIGHT_REUSE_OPTION_KEY
@@ -43,9 +43,12 @@ def _diffusion_model(model):
     except Exception:
         return None
 
-def _is_h3(diffusion_model):
+def _is_h3(diffusion_model, *, image=False):
     model_type = type(diffusion_model)
-    if not (model_type.__module__ == 'comfy.ldm.minimax.model' and model_type.__name__ == 'MiniMaxH3Model' and (getattr(diffusion_model, 'hidden_size', None) == 5376) and hasattr(diffusion_model, 'token_refiner') and hasattr(diffusion_model, 'rope') and hasattr(diffusion_model, 'video_patch_proj') and hasattr(diffusion_model, 'audio_patch_proj')):
+    expected_type = 'MiniMaxH3ImageModel' if image else 'MiniMaxH3Model'
+    if hasattr(diffusion_model, 'audio_patch_proj') == image:
+        return False
+    if not (model_type.__module__ == 'comfy.ldm.minimax.model' and model_type.__name__ == expected_type and (getattr(diffusion_model, 'hidden_size', None) == 5376) and hasattr(diffusion_model, 'token_refiner') and hasattr(diffusion_model, 'rope') and hasattr(diffusion_model, 'video_patch_proj')):
         return False
     blocks = getattr(diffusion_model, 'blocks', None)
     if not blocks or len(blocks) != 50:
@@ -130,14 +133,21 @@ class H3V100Optimize:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {'required': {'model': ('MODEL',), 'attention_backend': (('Flash', 'SOL'), {'default': 'Flash'}), 'sol_quality_profile': (SOL_QUALITY_PROFILES, {'default': QUALITY_PROFILE}), 'sol_tau': ('FLOAT', {'default': 1.0, 'min': 0.0, 'max': 4.0, 'step': 0.05}), 'easycache_mode': (('Off', 'Quality', 'Speed'), {'default': 'Off'}), 'dual_gpu': ('BOOLEAN', {'default': False}), 'dual_gpu_secondary': (_dual_gpu_secondary_options(), {'default': 'auto'})}}
+        return {'required': {'model': ('MODEL',), 'attention_backend': (('Flash', 'SOL'), {'default': 'Flash'}), 'sol_quality_profile': (SOL_QUALITY_PROFILES, {'default': QUALITY_PROFILE}), 'sol_tau': ('FLOAT', {'default': 1.0, 'min': 0.0, 'max': 4.0, 'step': 0.05}), 'easycache_mode': (('Off', 'Quality', 'Speed'), {'default': 'Off'}), 'dual_gpu': ('BOOLEAN', {'default': False}), 'dual_gpu_secondary': (_dual_gpu_secondary_options(), {'default': 'auto'})},
+                'optional': {'fp8_fast_output': ('BOOLEAN', {
+                    'default': False,
+                    'tooltip': 'Use FP32-output Tensor Core projection for eligible scaled FP8 video weights. May change the generated video. Audio rows retain FP32 projection.'
+                }), 'fp8_fast_merged_output': ('BOOLEAN', {
+                    'default': True,
+                    'tooltip': 'Automatically try dual V100 FP8 video projection. A verified low-rank LoRA can use a base projection plus two narrow multiplies. Audio rows retain FP32 projection.'
+                })}}
     RETURN_TYPES = ('MODEL',)
     RETURN_NAMES = ('model',)
     FUNCTION = 'patch'
     CATEGORY = 'MiniMax H3/V100'
-    DESCRIPTION = 'MiniMax H3 for V100/SM70: exact Flash or calibrated sparse Sol, optional audiovisual EasyCache, and optional second V100. INT8 ConvRot and scaled FP8 E4M3. Connect this MODEL to both samplers for split sampling. Single-card Sol enables Adaptive Budget; dual-card Sol uses the base route.'
+    DESCRIPTION = 'H3-Image W4A8 uses single-card Flash with EasyCache Off. H3 video supports Flash or calibrated sparse Sol, audiovisual EasyCache, and optional dual V100 with INT8 ConvRot or scaled FP8 E4M3. Connect this MODEL to both samplers for split sampling.'
 
-    def patch(self, model, mixed_precision=True, attention_backend=MODE_FLASH, sol_tau=1.0, sol_start_percent=0.2, sol_end_percent=0.8, long_projection_reuse=True, sol_topk_tail_blocks=SOL_TOPK_TAIL_BLOCKS, sol_min_tokens=SOL_SPEED_MIN_TOKENS, sol_minimum_gain_percent=SOL_MINIMUM_GAIN_PERCENT, sol_route_memory_limit_mib=SOL_ROUTE_MEMORY_LIMIT_MIB, easycache_mode=False, easycache_video_threshold=EASYCACHE_QUALITY_VIDEO_THRESHOLD, easycache_video_frame_p95_threshold=EASYCACHE_QUALITY_VIDEO_FRAME_P95_THRESHOLD, easycache_audio_threshold=EASYCACHE_QUALITY_AUDIO_THRESHOLD, easycache_start_percent=0.15, easycache_end_percent=0.85, easycache_video_storage='int8', easycache_memory_limit_mib=512, sol_quality_profile=QUALITY_PROFILE, easycache_quality_profile=QUALITY_PROFILE, sol_adaptive_budget=True, dual_gpu=False, dual_gpu_secondary='auto', cold_start_prefetch='off'):
+    def patch(self, model, mixed_precision=True, attention_backend=MODE_FLASH, sol_tau=1.0, sol_start_percent=0.2, sol_end_percent=0.8, long_projection_reuse=True, sol_topk_tail_blocks=SOL_TOPK_TAIL_BLOCKS, sol_min_tokens=SOL_SPEED_MIN_TOKENS, sol_minimum_gain_percent=SOL_MINIMUM_GAIN_PERCENT, sol_route_memory_limit_mib=SOL_ROUTE_MEMORY_LIMIT_MIB, easycache_mode=False, easycache_video_threshold=EASYCACHE_QUALITY_VIDEO_THRESHOLD, easycache_video_frame_p95_threshold=EASYCACHE_QUALITY_VIDEO_FRAME_P95_THRESHOLD, easycache_audio_threshold=EASYCACHE_QUALITY_AUDIO_THRESHOLD, easycache_start_percent=0.15, easycache_end_percent=0.85, easycache_video_storage='int8', easycache_memory_limit_mib=512, sol_quality_profile=QUALITY_PROFILE, easycache_quality_profile=QUALITY_PROFILE, sol_adaptive_budget=True, dual_gpu=False, dual_gpu_secondary='auto', cold_start_prefetch='off', fp8_fast_output=False, fp8_fast_merged_output=True):
         attention_backend = {'Flash': MODE_FLASH, 'SOL': MODE_SOL}.get(attention_backend, attention_backend)
         if easycache_mode in ('Quality', 'Speed'):
             easycache_quality_profile = easycache_mode.lower()
@@ -173,10 +183,17 @@ class H3V100Optimize:
         if not torch.cuda.is_available() or not any((torch.cuda.get_device_capability(index) == (7, 0) for index in range(torch.cuda.device_count()))):
             raise RuntimeError('H3 V100 Optimize requires an SM70 CUDA device.')
         diffusion_model = _diffusion_model(model)
+        if _is_h3(diffusion_model, image=True):
+            if dual_gpu or attention_backend != MODE_FLASH or easycache_mode != EASYCACHE_OFF:
+                raise ValueError('H3-Image W4A8 requires single GPU, Flash attention and EasyCache Off.')
+            from .image_w4a8 import patch_image
+            return (patch_image(model, diffusion_model),)
         if not _is_h3(diffusion_model):
             model_type = type(diffusion_model)
             raise RuntimeError(f'H3 V100 Optimize accepts only the validated MiniMax H3 model; received {model_type.__module__}.{model_type.__name__}.')
         weight_profile = detect_h3_weight_profile(diffusion_model)
+        if weight_profile == W6A8_PROFILE and (dual_gpu or attention_backend != MODE_FLASH or easycache_mode != EASYCACHE_OFF):
+            raise ValueError('H3 video W6A8 currently requires single GPU, Flash and EasyCache Off.')
         if bool(dual_gpu):
             _require_wddm_dual_allocator()
             choices = _dual_gpu_secondary_options()
@@ -197,6 +214,13 @@ class H3V100Optimize:
         dynamic_vbar_controller = NativeDynamicVBARPolicy(0.0, base_model=getattr(configured, 'model', None))
         configured_options[CONTROLLER_KEY] = dynamic_vbar_controller
         configured_options[WEIGHT_PROFILE_OPTION_KEY] = weight_profile
+        if weight_profile == FP8_E4M3_PROFILE:
+            from .fp8_output_projection import OPTION as FP8_OUTPUT_OPTION, PATCHED, MERGED
+            configured_options[PATCHED] = any(
+                key.endswith('.attn.out_proj.weight') for key in getattr(model, 'patches', {})
+            )
+            configured_options[MERGED] = bool(dual_gpu and fp8_fast_merged_output and configured_options[PATCHED])
+            configured_options[FP8_OUTPUT_OPTION] = bool(fp8_fast_output or configured_options[MERGED])
         configured_options[SOURCE_MODEL_FINGERPRINT_KEY] = _source_model_fingerprint(model, weight_profile)
         configured_options[PROJECTION_WEIGHT_REUSE_OPTION_KEY] = True
         install_runtime_memory_policy(configured_options, soft_free_floor_mib=CACHE_TRIM_THRESHOLD_MIB, hard_free_floor_mib=512, minimum_reclaimable_mib=512, cooldown_checks=12)
@@ -215,8 +239,10 @@ class H3V100Optimize:
         optimized, = H3RuntimePrefetchGuard().patch(optimized, enabled=False, adaptive_memory=True, experimental_fp16=fp16_mlp, projection_weight_reuse=True, phase_model_releaser=phase_model_releaser)
         if attention_backend == MODE_SOL:
             optimized, _sol_state = patch_model_for_fused_sol_speed(optimized, tau=effective_sol_tau, min_tokens=int(sol_min_tokens), minimum_gain_percent=float(sol_minimum_gain_percent), start_percent=effective_sol_start_percent, end_percent=effective_sol_end_percent, memory_limit_mib=int(sol_route_memory_limit_mib), quality_profile=str(sol_quality_profile))
-            if not bool(dual_gpu):
-                install_adaptive_budget(optimized.model_options.setdefault('transformer_options', {}), min_tokens=int(sol_min_tokens))
+            if bool(sol_adaptive_budget):
+                budget_options=optimized.model_options.setdefault('transformer_options', {})
+                install_adaptive_budget(budget_options, min_tokens=int(sol_min_tokens))
+                budget_options[ADAPTIVE_POLICY_KEY]['dual_head_local']=bool(dual_gpu)
         if easycache_mode != EASYCACHE_OFF:
             optimized, _easycache_state = patch_model_for_h3_easycache(optimized, mode=str(easycache_mode), refresh_backend=str(attention_backend), video_threshold=effective_easycache_video_threshold, video_frame_p95_threshold=effective_easycache_video_frame_p95_threshold, audio_threshold=effective_easycache_audio_threshold, start_percent=float(easycache_start_percent), end_percent=float(easycache_end_percent), video_storage=str(easycache_video_storage), memory_limit_mib=int(easycache_memory_limit_mib), quality_profile=str(easycache_quality_profile))
         optimized = patch_model_for_runtime_memory_lifecycle(optimized)

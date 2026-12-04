@@ -60,8 +60,14 @@ def acquire(state, primary, tokens, hidden, head_dim, options, requirements):
     # Prefer balanced work, then examine BOTH redistribution directions. Each
     # candidate still needs fresh secondary/RAM checks and actual primary QKV.
     candidates = _candidate_heads(total_heads, minimum)
+    from .dual_time_balance import preferred_heads
+    timed_preference=preferred_heads(total_heads,minimum,requirements.get('attention_cost_ms_per_head'),requirements.get('attention_cost_ms_fixed'))
+    if timed_preference is not None:candidates=[timed_preference]+candidates
+    if requirements.get('attention_primary_heads') is not None:
+        candidates=[int(requirements['attention_primary_heads'])];timed_preference=None
     trimmed_secondary = False
-    for heads in candidates:
+    for candidate_index, heads in enumerate(candidates):
+        timed_probe=timed_preference is not None and candidate_index==0
         req = dict(requirements, attention_primary_heads=heads,
                    attention_qkv_preallocated=True)
         def potential_snapshot(index):
@@ -84,6 +90,7 @@ def acquire(state, primary, tokens, hidden, head_dim, options, requirements):
         except torch.cuda.OutOfMemoryError:
             pass
         if qkv is None:
+            if timed_probe:continue
             request_cuda_headroom(device, options, reason='dual-graph-qkv',
                 required_free_bytes=required, minimum_reclaimable_mib=0,
                 honor_cooldown=False, allow_vbar_release=True)
@@ -96,7 +103,7 @@ def acquire(state, primary, tokens, hidden, head_dim, options, requirements):
         transferred = False
         try:
             secondary_owner = acquire_secondary(state, secondary, total_heads-heads, tokens, head_dim)
-            if secondary_owner is None and not trimmed_secondary:
+            if secondary_owner is None and not trimmed_secondary and not timed_probe:
                 state._graph_executor.submit(_trim_secondary_cache, secondary).result()
                 trimmed_secondary = True
                 secondary_owner = acquire_secondary(state, secondary, total_heads-heads, tokens, head_dim)
@@ -112,11 +119,11 @@ def acquire(state, primary, tokens, hidden, head_dim, options, requirements):
                 gpu_snapshot=owned_snapshot, host_snapshot=state._host_snapshot,
                 performance_floor_tokens=state.performance_floor_tokens)
             admission = runtime.prepare(tokens, **req)
-            if not admission.enabled and admission.attention.secondary_margin_bytes < 0 and not trimmed_secondary:
+            if not admission.enabled and admission.attention.secondary_margin_bytes < 0 and not trimmed_secondary and not timed_probe:
                 state._graph_executor.submit(_trim_secondary_cache, secondary).result()
                 trimmed_secondary = True
                 admission = runtime.prepare(tokens, **req)
-            if not admission.enabled and admission.attention.primary_margin_bytes < 0:
+            if not admission.enabled and admission.attention.primary_margin_bytes < 0 and not timed_probe:
                 request_cuda_headroom(device, options, reason='dual-graph-remainder',
                     required_free_bytes=max(0, required-owned_bytes),
                     minimum_reclaimable_mib=0, honor_cooldown=False,

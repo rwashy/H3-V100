@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.1.0-rc1
+
+See [release notes](RELEASE_NOTES.md).
+
 ## v2.0.3
 
 - Fix an FP16 overflow in the MLP output projection observed in a long-sequence

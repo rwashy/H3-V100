@@ -1,2 +1,1 @@
-# No third-party pip dependencies.
-# ComfyUI supplies a compatible CUDA-enabled PyTorch runtime.
+# ComfyUI provides PyTorch and NumPy. Optional CUDA paths use compatible CuPy and comfy-kitchen supplied by the environment.

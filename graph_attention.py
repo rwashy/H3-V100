@@ -5,9 +5,11 @@ remain bounded pinned-host staging; exact/SOL/audio mathematics are unchanged.
 """
 from contextlib import ExitStack, nullcontext
 import torch
+from . import fp8_output_projection as fp8_output
+from .dual_range_pipeline import run_ranges, stage_secondary
 from .dual_attention import (
     _local_qkv, _local_qkv_chunk, _local_audio, _local_range,
-    _local_sol_stream, _local_sol_next,
+    _local_sol_stream, _local_sol_next, ExactVideoBatch,
     _exact_audio_skip_ranges, qkv_head_rows, out_head_columns,
 )
 
@@ -36,7 +38,7 @@ def release_cached_secondary(device):
 class _SecondaryActor:
     """Own every cuda:1 exact-attention tensor on one non-graph worker thread."""
 
-    def __init__(self, device, attention, pool, heads, key_chunk):
+    def __init__(self, device, attention, pool, heads, key_chunk, video_batch):
         self.device = device
         self.attention = attention
         self.pool = pool
@@ -47,6 +49,9 @@ class _SecondaryActor:
         self.audio = None
         self.sol_stream = None
         self.sol_iterator = None
+        self.profile = False
+        self.last_timing = None
+        self.video_batch = video_batch
 
     def _device(self):
         torch.cuda.set_device(self.device)
@@ -57,6 +62,10 @@ class _SecondaryActor:
         tensor.copy_(host, non_blocking=True)
         torch.cuda.synchronize(self.device)
         self.items[name] = tensor
+
+    def prepare_output(self, scale):
+        self._device()
+        self.items['out_weight'] = fp8_output.prepare(self.items['out_weight'], scale)
 
     def allocate(self, name, shape, dtype):
         self._device()
@@ -121,24 +130,34 @@ class _SecondaryActor:
         self.sol_stream, _ = _local_sol_stream(self.qkv, config)
         self.sol_iterator = iter(self.sol_stream)
 
-    def next_sol(self):
+    def next_sol(self, slot=0):
         self._device()
+        if self.profile:
+            start_event = torch.cuda.Event(enable_timing=True)
+            end_event = torch.cuda.Event(enable_timing=True)
+            start_event.record()
         start, part = _local_sol_next(self.sol_iterator, self.items['out_weight'], self.audio)
+        if self.profile:end_event.record()
         count = int(part.shape[0])
         if count > self.pool.partial.shape[0]:
             raise RuntimeError('secondary Sol query range exceeds admitted pool')
-        self.pool.partial[:count].copy_(part, non_blocking=True)
-        torch.cuda.synchronize(self.device)
+        copy_ms = stage_secondary(part,self.pool,slot,self.device,profile=self.profile)
+        if self.profile:self.last_timing = dict(compute_ms=float(start_event.elapsed_time(end_event)),transfer_ms=copy_ms)
         return start, count
 
-    def compute_range(self, ops, start, stop, tokens, scale, audio_skip_ranges):
+    def compute_range(self, ops, start, stop, tokens, scale, audio_skip_ranges, slot=0):
         self._device()
+        if self.profile:
+            start_event = torch.cuda.Event(enable_timing=True)
+            end_event = torch.cuda.Event(enable_timing=True)
+            start_event.record()
         part = _local_range(
             ops, self.qkv, self.items['out_weight'], start, stop, tokens,
-            scale, self.audio, audio_skip_ranges=audio_skip_ranges,
+            scale, self.audio, audio_skip_ranges=audio_skip_ranges, video_batch=self.video_batch,
         )
-        self.pool.partial[:stop - start].copy_(part, non_blocking=True)
-        torch.cuda.synchronize(self.device)
+        if self.profile:end_event.record()
+        copy_ms = stage_secondary(part,self.pool,slot,self.device,profile=self.profile)
+        if self.profile:self.last_timing = dict(compute_ms=float(start_event.elapsed_time(end_event)),transfer_ms=copy_ms)
         del part
 
     def reset(self):
@@ -149,6 +168,7 @@ class _SecondaryActor:
         finally:
             self.sol_iterator = self.sol_stream = None
             self.qkv = None
+            self.video_batch.rows = None
             self.audio = None
             self.items.clear()
             torch.cuda.synchronize(self.device)
@@ -166,7 +186,9 @@ def run(state, attention, target, rope_freqs, transformer_options,
     head_dim = int(attention.head_dim)
     tokens = int(target.shape[0])
     hidden = int(target.shape[1])
-    actor = _SecondaryActor(secondary, attention, pool, secondary_heads, key_chunk)
+    largest_shard = max(primary_heads, secondary_heads)
+    actor = _SecondaryActor(secondary, attention, pool, secondary_heads, key_chunk,
+                            ExactVideoBatch(largest_shard, transformer_options))
     def on_secondary(function, *args):
         return state._graph_executor.submit(_secondary_worker, function, *args).result()
 
@@ -210,6 +232,10 @@ def run(state, attention, target, rope_freqs, transformer_options,
             source1 = out_head_columns(weight, *ranges[1], heads, head_dim)
             stage('out_weight', source1)
             del source1
+            projection_scale = fp8_output.checkpoint_scale(attention.out_proj, transformer_options)
+            if projection_scale is not None:
+                out0 = fp8_output.prepare(out0, fp8_output.head_scale(projection_scale, *ranges[0], head_dim))
+                on_secondary(actor.prepare_output, fp8_output.head_scale(projection_scale, *ranges[1], head_dim))
         del prepared, weight, bias
 
         q_weight0 = model_management.cast_to(attention.q_norm.weight, dtype=torch.float32, device=primary).contiguous()
@@ -287,46 +313,37 @@ def run(state, attention, target, rope_freqs, transformer_options,
         scale = head_dim ** (-0.5)
         if is_sol:
             config = dict(sol_config, scale=scale)
-            pending = state._graph_executor.submit(_secondary_worker, actor.start_sol, config)
-            primary_stream, _ = _local_sol_stream(qkv0, config)
+            configs=state.sol_stream_configs(config,primary,secondary,primary_heads,secondary_heads,graph_owned=True)
+            pending = state._graph_executor.submit(_secondary_worker, actor.start_sol, configs[1])
+            primary_stream, _ = _local_sol_stream(qkv0, configs[0])
             primary_iterator = iter(primary_stream)
             pending.result()
-            cursor = 0
-            while cursor < tokens:
-                pending = state._graph_executor.submit(_secondary_worker, actor.next_sol)
-                start, primary_part = _local_sol_next(primary_iterator, out0, audio0)
-                secondary_start, secondary_count = pending.result()
-                count = int(primary_part.shape[0])
-                if start != cursor or secondary_start != cursor or count != secondary_count:
-                    raise RuntimeError('dual Sol head streams returned different query ranges')
-                if count > pool.partial.shape[0] or cursor + count > tokens:
-                    raise RuntimeError('dual Sol query range exceeds admitted pool')
-                returned = values['returned'][:count]
-                returned.copy_(pool.partial[:count], non_blocking=True)
-                torch.cuda.synchronize(primary)
-                primary_part.add_(returned).mul_(16.0)
-                target[cursor:cursor + count].copy_(primary_part)
-                transaction.mark_partial_target_write()
-                del primary_part
-                cursor += count
-        for start in range(0, 0 if is_sol else tokens, state.query_chunk):
-            stop = min(tokens, start + state.query_chunk)
-            pending = state._graph_executor.submit(
-                _secondary_worker, actor.compute_range, ops, start, stop,
-                tokens, scale, audio_skip_ranges,
-            )
-            primary_part = _local_range(
-                ops, qkv0, out0, start, stop, tokens, scale, audio0,
-                audio_skip_ranges=audio_skip_ranges,
-            )
-            pending.result()
-            returned = values['returned'][:stop - start]
-            returned.copy_(pool.partial[:stop - start], non_blocking=True)
-            torch.cuda.synchronize(primary)
-            primary_part.add_(returned).mul_(16.0)
-            target[start:stop].copy_(primary_part)
-            transaction.mark_partial_target_write()
-            del primary_part
+            timing=state.range_timing(primary,transformer_options)
+            actor.profile=timing is not None
+            report=run_ranges(tokens=tokens,primary=primary,pool=pool,returned=values['returned'],
+                target=target,transaction=transaction,next_primary=lambda:_local_sol_next(primary_iterator,out0,audio0),
+                next_secondary=actor.next_sol,submit=lambda function,*args:state._graph_executor.submit(_secondary_worker,function,*args),
+                pipeline=state.range_pipeline_enabled,timing=timing,secondary_timing=lambda:actor.last_timing,residual_sink=state.active_residual_checkpoint)
+        else:
+            timing=state.range_timing(primary,transformer_options)
+            actor.profile=timing is not None
+            primary_cursor=[0];secondary_cursor=[0]
+            primary_batch = ExactVideoBatch(largest_shard, transformer_options)
+            def next_primary():
+                start=primary_cursor[0];stop=min(tokens,start+state.query_chunk)
+                primary_cursor[0]=stop
+                return start,_local_range(ops,qkv0,out0,start,stop,tokens,scale,audio0,audio_skip_ranges=audio_skip_ranges,video_batch=primary_batch)
+            def next_secondary(slot):
+                start=secondary_cursor[0];stop=min(tokens,start+state.query_chunk)
+                secondary_cursor[0]=stop
+                actor.compute_range(ops,start,stop,tokens,scale,audio_skip_ranges,slot)
+                return start,stop-start
+            report=run_ranges(tokens=tokens,primary=primary,pool=pool,returned=values['returned'],
+                target=target,transaction=transaction,next_primary=next_primary,next_secondary=next_secondary,
+                submit=lambda function,*args:state._graph_executor.submit(_secondary_worker,function,*args),
+                pipeline=state.range_pipeline_enabled,timing=timing,secondary_timing=lambda:actor.last_timing,residual_sink=state.active_residual_checkpoint,
+                overlap_return=primary_batch.overlap_return(primary_heads, state.query_chunk))
+        state.record_range_timing(report,tokens,(primary_heads,secondary_heads),transformer_options,sol_config=sol_config,devices=(primary.index,secondary.index))
 
     finally:
         if pending is not None:
