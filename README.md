@@ -1,4 +1,6 @@
-# H3 V100 Optimize 2.0.3
+# H3 V100 Optimize
+
+[**Latest stable release: v2.1.0**](https://github.com/rwashy/H3-V100/releases/tag/v2.1.0) · [Download the runtime ZIP](https://github.com/rwashy/H3-V100/releases/download/v2.1.0/H3_V100-v2.1.0.zip). The default branch contains v2.0.3.
 
 [简体中文](README_zh-CN.md) | English
 

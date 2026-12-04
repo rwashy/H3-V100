@@ -1,4 +1,6 @@
-# H3 V100 Optimize 2.0.3
+# H3 V100 Optimize
+
+[**最新正式版 v2.1.0**](https://github.com/rwashy/H3-V100/releases/tag/v2.1.0) · [下载运行包](https://github.com/rwashy/H3-V100/releases/download/v2.1.0/H3_V100-v2.1.0.zip)。默认分支的代码版本为 v2.0.3。
 
 简体中文 | [English](README.md)
 
