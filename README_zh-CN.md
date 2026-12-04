@@ -1,4 +1,4 @@
-# H3 V100 Optimize 2.1.0-rc1
+# H3 V100 Optimize 2.1.0
 
 本包适用于 Windows x64、CPython 3.12、PyTorch 2.8.0+cu128 与 Tesla V100 SM70。需使用支持 MiniMax H3 与 DynamicVRAM 的 ComfyUI。图像 W4A8 已在 ComfyUI 0.46.4、comfy-kitchen 0.2.41、CuPy 13.6.0 上验证。可选的 W4 与视频 VAE 融合路径使用兼容的 CuPy。
 

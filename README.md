@@ -1,4 +1,4 @@
-# H3 V100 Optimize 2.1.0-rc1
+# H3 V100 Optimize 2.1.0
 
 [简体中文](README_zh-CN.md) · [Release results](RELEASE_NOTES.md) · [Notices](NOTICE.md)
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## v2.1.0-rc1
+## v2.1.0
 
 See [release notes](RELEASE_NOTES.md).
 
