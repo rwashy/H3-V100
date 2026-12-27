@@ -8,8 +8,9 @@ function refresh(node) {
     if (!device) return;
     const hidden = widgets.find(w => w.name === "gpu_mode")?.value !== "Dual";
     device._h3Original ??= {type: device.type, computeSize: device.computeSize};
-    device.hidden = hidden;
+    // Restoring the combo type can reapply the previous options.hidden value.
     device.type = hidden ? "hidden" : device._h3Original.type;
+    device.hidden = hidden;
     device.computeSize = hidden ? () => [0, -4] : device._h3Original.computeSize;
     node.setSize?.(node.computeSize());
     node.graph?.setDirtyCanvas(true, true);

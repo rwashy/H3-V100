@@ -2,7 +2,7 @@
 
 面向 Windows 和 Tesla V100 的 ComfyUI 节点。支持 MiniMax H3 文生视频、参考图生视频、文生图和多参考图编辑。
 
-[下载发布包](https://github.com/rwashy/H3-V100/releases) · [更新说明与完整实测](RELEASE_NOTES.md) · [量化与显存策略](QUANT_ROUTES.md) · [源码](SOURCE.md) · [许可与致谢](NOTICE.md)
+[下载发布包](https://github.com/rwashy/H3-V100/releases) · [更新说明与完整实测](docs/RELEASE_NOTES.md) · [量化与显存策略](docs/QUANT_ROUTES.md) · [源码](docs/SOURCE.md) · [许可与致谢](NOTICE.md)
 
 ## 支持范围
 
