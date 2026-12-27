@@ -1,7 +1,9 @@
 """Packaged SM70 kernels for the validated scaled-FP16 H3 MLP boundary."""
 from pathlib import Path
+from threading import Lock
 import torch
 from .device_support import is_sm70_device
+_load_lock = Lock()
 _loaded = False
 _load_attempted = False
 _load_error = None
@@ -12,6 +14,14 @@ def _ops_available():
     return hasattr(namespace, 'scaled_swiglu_out') and hasattr(namespace, 'scale_store_fp16_to_fp32')
 
 def load_extension():
+    if _loaded:
+        return True
+    # Registration releases the GIL. Wait for its result before caching
+    # availability on a second device, including when registration fails.
+    with _load_lock:
+        return _load_extension_locked()
+
+def _load_extension_locked():
     global _loaded, _load_attempted, _load_error
     if _loaded or _ops_available():
         _loaded = True

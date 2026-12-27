@@ -6,8 +6,6 @@ attention/MLP result.
 """
 from __future__ import annotations
 from dataclasses import dataclass
-import ctypes
-import os
 from typing import Callable
 try:
     from .dual_gpu_plan import DeviceMemory, HostMemory, HostStagingPlan, ParallelPlan, plan_attention_heads, plan_host_staging, plan_mlp_channels
@@ -57,20 +55,15 @@ class OperationTransaction:
         return {'fallback_allowed': True, 'fresh_target_required': bool(self.partial_target_write), 'restart_scope': self.name}
 
 def system_host_memory() -> HostMemory:
-    """Read live host memory without adding a psutil dependency."""
-    if os.name == 'nt':
-
-        class MEMORYSTATUSEX(ctypes.Structure):
-            _fields_ = (('dwLength', ctypes.c_ulong), ('dwMemoryLoad', ctypes.c_ulong), ('ullTotalPhys', ctypes.c_ulonglong), ('ullAvailPhys', ctypes.c_ulonglong), ('ullTotalPageFile', ctypes.c_ulonglong), ('ullAvailPageFile', ctypes.c_ulonglong), ('ullTotalVirtual', ctypes.c_ulonglong), ('ullAvailVirtual', ctypes.c_ulonglong), ('ullAvailExtendedVirtual', ctypes.c_ulonglong))
-        state = MEMORYSTATUSEX()
-        state.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(state)):
-            raise OSError('GlobalMemoryStatusEx failed')
-        return HostMemory(int(state.ullTotalPhys), int(state.ullAvailPhys))
-    page = os.sysconf('SC_PAGE_SIZE')
-    total = page * os.sysconf('SC_PHYS_PAGES')
-    available = page * os.sysconf('SC_AVPHYS_PAGES')
-    return HostMemory(int(total), int(available))
+    if __package__:
+        from . import host_budget
+    else:
+        import host_budget
+    mem = host_budget.memory()
+    if mem is None or mem.total <= 0:
+        raise OSError('host capacity unavailable')
+    return HostMemory(mem.total, min(mem.available, mem.commit_free),
+                      host_budget.headroom(mem, 'transfer'))
 
 def torch_device_memory(index: int) -> DeviceMemory:
     """Read driver-visible free/total bytes without allocating a CUDA tensor."""
@@ -107,7 +100,7 @@ class DualAdaptiveAdmission:
         self.performance_floor_tokens = max(1, int(performance_floor_tokens))
         self._epoch = 0
 
-    def prepare(self, tokens: int, *, query_chunk: int=2048, mlp_chunk: int=640, sol_route: bool=False, active_phases: tuple[str, ...]=('attention', 'mlp'), audio_rows: int=0, audio_key_chunk: int=1024, host_attention_slots: int=2, attention_minimum_heads: int=19, attention_decode_extra_bytes: int=0, attention_primary_heads=None, attention_qkv_preallocated=False, attention_cost_ms_per_head=None, attention_cost_ms_fixed=None, attention_residual_backup_bytes=0) -> RuntimeAdmission:
+    def prepare(self, tokens: int, *, query_chunk: int=2048, mlp_chunk: int=640, sol_route: bool=False, active_phases: tuple[str, ...]=('attention', 'mlp'), audio_rows: int=0, audio_key_chunk: int=1024, audio_query_chunk: int=512, host_attention_slots: int=2, attention_minimum_heads: int=19, attention_decode_extra_bytes: int=0, attention_primary_heads=None, attention_preferred_heads=None, attention_qkv_preallocated=False, attention_cost_ms_per_head=None, attention_cost_ms_fixed=None, attention_residual_backup_bytes=0, attention_pageable_backup=False) -> RuntimeAdmission:
         """Sample both GPUs and RAM once, then bind every plan to one epoch."""
         active_phases = tuple(dict.fromkeys((str(value) for value in active_phases)))
         unknown = set(active_phases).difference(('attention', 'mlp'))
@@ -117,13 +110,39 @@ class DualAdaptiveAdmission:
         primary = self.gpu_snapshot(self.primary_index)
         secondary = self.gpu_snapshot(self.secondary_index)
         host = self.host_snapshot()
+        if attention_pageable_backup:
+            # Page-backed storage costs RAM/commit but does not consume the
+            # pinned transfer pool. Reserve it before calculating that pool.
+            available = max(0, host.available_bytes - int(attention_residual_backup_bytes))
+            host = HostMemory(host.total_bytes, available, host.reserve_bytes)
+            attention_residual_backup_bytes = 0
         if tokens < self.performance_floor_tokens:
             disabled = ParallelPlan(False, 0, 0, 0, 0, 0, 0, 0, 0, 'below-performance-floor')
             staging = HostStagingPlan(False, 0, 0, 0, 0, 0, 0, 0, 'gpu-plan-disabled')
             return RuntimeAdmission(False, self._epoch, tokens, primary, secondary, host, disabled, disabled, staging, active_phases, 'below-performance-floor')
-        attention = plan_attention_heads(tokens, query_chunk, primary, secondary, sol_route=sol_route, audio_rows=audio_rows, audio_key_chunk=audio_key_chunk, minimum_heads=attention_minimum_heads, primary_decode_extra_bytes=attention_decode_extra_bytes, fixed_primary_heads=attention_primary_heads, primary_qkv_preallocated=attention_qkv_preallocated,cost_ms_per_head=attention_cost_ms_per_head,cost_ms_fixed=attention_cost_ms_fixed)
+        def heads_for(fixed):
+            return plan_attention_heads(tokens, query_chunk, primary, secondary, sol_route=sol_route, audio_rows=audio_rows, audio_key_chunk=audio_key_chunk, audio_query_chunk=audio_query_chunk, minimum_heads=attention_minimum_heads, primary_decode_extra_bytes=attention_decode_extra_bytes, fixed_primary_heads=fixed, primary_qkv_preallocated=attention_qkv_preallocated,cost_ms_per_head=attention_cost_ms_per_head,cost_ms_fixed=attention_cost_ms_fixed)
+        attention = heads_for(attention_primary_heads)
         mlp = plan_mlp_channels(tokens, mlp_chunk, primary, secondary) if 'mlp' in active_phases else ParallelPlan(False, 0, 0, 0, 0, 0, 0, 0, 0, 'phase-inactive')
-        staging = plan_host_staging(tokens, query_chunk, host, attention, mlp, mlp_chunk_tokens=mlp_chunk, sol_route=sol_route, use_attention='attention' in active_phases, use_mlp='mlp' in active_phases, attention_slot_options=(max(1, int(host_attention_slots)),),attention_extra_host_bytes=int(attention_residual_backup_bytes))
+        slots = (max(1, int(host_attention_slots)),)
+        if (slots == (2,) and active_phases == ('attention',) and not sol_route
+                and (attention_residual_backup_bytes or attention_pageable_backup)):
+            # Keep both devices. Serialise only the range hand-off as a last resort.
+            slots = (2, 1)
+        def staging_for(plan):
+            return plan_host_staging(tokens, query_chunk, host, plan, mlp, mlp_chunk_tokens=mlp_chunk, sol_route=sol_route, use_attention='attention' in active_phases, use_mlp='mlp' in active_phases, attention_slot_options=slots,attention_extra_host_bytes=int(attention_residual_backup_bytes))
+        staging = staging_for(attention)
+        # A soft preference cannot take precedence over a fixed split or
+        # require a new GPU/host reservation when the incumbent no longer fits.
+        if (attention_primary_heads is None and attention_preferred_heads is not None
+                and 'attention' in active_phases
+                and attention_minimum_heads <= attention_preferred_heads <= 56-attention_minimum_heads
+                and attention.primary_units != attention_preferred_heads):
+            retained = heads_for(attention_preferred_heads)
+            if retained.enabled:
+                retained_staging = staging_for(retained)
+                if retained_staging.enabled:
+                    attention, staging = retained, retained_staging
         attention_required = 'attention' in active_phases
         mlp_required = 'mlp' in active_phases
         enabled = (attention.enabled or not attention_required) and (mlp.enabled or not mlp_required) and staging.enabled
@@ -144,9 +163,7 @@ class DualAdaptiveAdmission:
         primary = self.gpu_snapshot(self.primary_index)
         secondary = self.gpu_snapshot(self.secondary_index)
         host = self.host_snapshot()
-        host_reserve = max(2 * 1024 ** 3, int(host.total_bytes * 0.05))
-        host_usable = max(0, host.available_bytes - host_reserve)
-        current_pinned_limit = min(int(host.total_bytes * 0.08), int(host_usable * 0.2))
+        host_reserve, _, current_pinned_limit = host.limits()
         primary_required = max((getattr(admission, phase).primary_required_bytes for phase in admission.active_phases), default=0)
         secondary_required = max((getattr(admission, phase).secondary_required_bytes for phase in admission.active_phases), default=0)
         primary_reserve = max((getattr(admission, phase).primary_reserve_bytes for phase in admission.active_phases), default=0)

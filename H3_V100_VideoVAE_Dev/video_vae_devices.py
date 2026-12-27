@@ -42,7 +42,6 @@ def _parallel_temporal(model, z, output_buffer, peer_model, device):
     local = copy(model)
     pending = None
     index = 0
-    completed = 0
     peer_available = True
 
     @torch.inference_mode()
@@ -52,7 +51,7 @@ def _parallel_temporal(model, z, output_buffer, peer_model, device):
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         def route(clip):
-            nonlocal index, pending, completed, peer_available
+            nonlocal index, pending, peer_available
             i = index
             index += 1
             if pending is not None:
@@ -63,7 +62,6 @@ def _parallel_temporal(model, z, output_buffer, peer_model, device):
                     peer_available = False
                     LOG.warning("H3 video VAE: secondary OOM on clip %d, continuing on %s", i, z.device)
                 else:
-                    completed += 1
                     return host.to(z.device)
                 finally:
                     pending = None
@@ -74,7 +72,6 @@ def _parallel_temporal(model, z, output_buffer, peer_model, device):
 
         local._adaptive_decode = route
         result = type(model).decode_temporal(local, z, output_buffer)
-    LOG.info("H3 video VAE: %s decoded %d clips, %s decoded %d", z.device, count-completed, device, completed)
     return result
 
 
@@ -138,7 +135,6 @@ class ClipScheduler:
         model = self.model
         native = type(model).decode_temporal
         if not _worth_splitting(self.policy, model, z.shape, warm=True) or not _DUAL_SLOT.acquire(blocking=False):
-            LOG.info("H3 video VAE %s: single device %s for this decode", self.policy, z.device)
             return native(model, z, output_buffer)
         try:
             device = self._select(z)
@@ -146,7 +142,7 @@ class ClipScheduler:
                 try:
                     peer = self._prepare(device)
                 except OSError as exc:
-                    LOG.warning("H3 video VAE: secondary weights unavailable: %s", exc)
+                    LOG.warning("H3 video VAE: secondary weights unavailable: %s", type(exc).__name__)
                 except Exception as exc:
                     mm.raise_non_oom(exc)
                     LOG.warning("H3 video VAE: secondary model exceeds available VRAM")
@@ -155,5 +151,4 @@ class ClipScheduler:
                         return _parallel_temporal(model, z, output_buffer, peer, device)
         finally:
             _DUAL_SLOT.release()
-        LOG.info("H3 video VAE %s: using %s alone after secondary admission", self.policy, z.device)
         return native(model, z, output_buffer)

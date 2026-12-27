@@ -15,7 +15,7 @@ def eligible_root(x):
 
 
 class ResidualCheckpoint:
-    def __init__(self,root,gate,segments):
+    def __init__(self,root,gate,segments,*,backup=None,pinned=True):
         if root.ndim!=2 or root.dtype!=torch.float32:raise ValueError('FP32 residual matrix required')
         cursor=0
         for a,b,row in segments:
@@ -26,13 +26,19 @@ class ResidualCheckpoint:
         if cursor!=root.shape[0] or gate.shape[-1]!=root.shape[-1]:raise ValueError('residual gate shape mismatch')
         self.root=root;self.gate=gate;self.segments=tuple(segments)
         self.nbytes=root.numel()*root.element_size()
-        self.backup=torch.empty_like(root,device='cpu',pin_memory=root.is_cuda)
+        if backup is None:
+            backup = torch.empty_like(root, device='cpu', pin_memory=root.is_cuda and pinned)
+        elif (backup.device.type != 'cpu' or backup.dtype != root.dtype or backup.shape != root.shape
+              or not backup.is_contiguous() or backup.is_pinned() != pinned):
+            raise ValueError('incompatible residual buffer')
+        self.backup = backup
+        self.pinned = bool(root.is_cuda and pinned)
         self.ready=None;self.copy_start=None;self.cursor=0;self.mutated=False
         self.prepared_workspace=None;self.workspace_state=None
         if root.is_cuda:
             with torch.cuda.device(root.device):
                 self.copy_start=torch.cuda.Event(enable_timing=True);self.ready=torch.cuda.Event(enable_timing=True)
-                self.copy_start.record();self.backup.copy_(root,non_blocking=True);self.ready.record()
+                self.copy_start.record();self.backup.copy_(root,non_blocking=self.pinned);self.ready.record()
         else:self.backup.copy_(root)
 
     @property
@@ -41,6 +47,17 @@ class ResidualCheckpoint:
     @property
     def backup_copy_ms(self):
         return 0. if self.ready is None else float(self.copy_start.elapsed_time(self.ready))
+
+    def demote(self):
+        """Only before the first range. Preserve the pristine FP32 copy."""
+        if self.cursor or not self.pinned:
+            raise RuntimeError('residual migration outside admission')
+        if self.ready is not None:
+            self.ready.synchronize()
+        ordinary = torch.empty_like(self.backup, device='cpu', pin_memory=False)
+        ordinary.copy_(self.backup)
+        self.backup = ordinary
+        self.pinned = False
 
     def normalize_inplace(self,norm):
         from .bounded_norm import run_chunked_norm,CHUNK_ROWS
@@ -59,7 +76,7 @@ class ResidualCheckpoint:
             if torch.is_tensor(row) and row.ndim>0:row=row[first-int(a):last-int(a)]
             local.append((first-int(start),last-int(start),row))
         view=self.root[int(start):stop]
-        view.copy_(self.backup[int(start):stop],non_blocking=True)
+        view.copy_(self.backup[int(start):stop],non_blocking=self.pinned)
         _mod_gate(view,self.gate,projected,local)
         self.cursor=stop
 
@@ -74,7 +91,7 @@ class ResidualCheckpoint:
 
     def restore(self):
         if self.ready is not None:self.ready.synchronize()
-        self.root.copy_(self.backup,non_blocking=True)
+        self.root.copy_(self.backup,non_blocking=self.pinned)
         self.cursor=0;self.mutated=False
 
     def close(self):

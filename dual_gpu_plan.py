@@ -19,6 +19,12 @@ class DeviceMemory:
 class HostMemory:
     total_bytes: int
     available_bytes: int
+    reserve_bytes: int = 0
+
+    def limits(self):
+        reserve = max(self.reserve_bytes, 2 * 1024 ** 3, int(self.total_bytes * 0.05))
+        usable = max(0, self.available_bytes - reserve)
+        return reserve, usable, min(int(self.total_bytes * 0.08), int(usable * 0.2))
 
 @dataclass(frozen=True)
 class ParallelPlan:
@@ -189,9 +195,7 @@ def plan_host_staging(tokens: int, query_chunk: int, host: HostMemory, attention
         raise ValueError('invalid MLP slot options')
     if host.total_bytes <= 0 or not 0 <= host.available_bytes <= host.total_bytes:
         raise ValueError('invalid host memory snapshot')
-    reserve = max(2 * 1024 ** 3, int(host.total_bytes * 0.05))
-    usable = max(0, host.available_bytes - reserve)
-    pinned_limit = min(int(host.total_bytes * 0.08), int(usable * 0.2))
+    reserve, usable, pinned_limit = host.limits()
     if not use_attention and (not use_mlp):
         return HostStagingPlan(False, 0, 0, 0, 0, reserve, pinned_limit, usable, 'no-active-phase')
     if use_attention and (not attention.enabled) or (use_mlp and (not mlp.enabled)):
@@ -217,7 +221,9 @@ def plan_host_staging(tokens: int, query_chunk: int, host: HostMemory, attention
     for attention_slots in attention_candidates:
         for mlp_slots in mlp_candidates:
             for input_chunk in chunks:
-                activation = attention_slots * input_chunk * hidden * 2 if use_attention else 0
+                # _PinnedPool has one input and N partials. Double-buffered
+                # input staging borrows raw AFTER the weight transfer.
+                activation = input_chunk * hidden * 2 if use_attention else 0
                 partials = attention_slots * query_chunk * hidden * 4 if use_attention else 0
                 mlp_stage = mlp_slots * mlp_chunk_tokens * hidden * (2 + 2) if use_mlp else 0
                 rope_stage = input_chunk * rope_table_elements_per_token * 4 if use_attention else 0

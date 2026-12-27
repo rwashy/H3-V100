@@ -1,5 +1,7 @@
 """Model-scoped W4 projection decoding and LoRA writeback for H3 Image on SM70."""
 from contextvars import ContextVar
+from . import image_w4_output
+from .image_w4_output import w4a8_int8_linear
 from functools import lru_cache
 import logging
 from pathlib import Path
@@ -23,18 +25,21 @@ def _eligible(args):
 
     q = args["qdata"]
     resources = _active.get()
-    if resources is not None and q.device == resources.device and tuple(q.shape) in PACKED_SHAPES:
+    if (resources is not None and isinstance(q, torch.Tensor) and q.device == resources.device
+            and ((args['output_dtype'] == torch.float16 and tuple(q.shape) in PACKED_SHAPES)
+                 or (args['output_dtype'] == torch.float32 and tuple(q.shape) == (5376, 3584)
+                     and getattr(resources, 'float_kernel', None) is not None))):
         rows, packed_cols = q.shape
         expected = ((q, torch.int8, q.shape),
                     (args["s_rel"], torch.float8_e4m3fn, (rows, packed_cols // 8)),
                     (args["s_channel"], torch.float32, (rows,)),
                     (args["codebook"], torch.float32, (16,)))
         if (args["group_size"] == 16 and args["convrot_groupsize"] == 256
-                and args["output_dtype"] == torch.float16 and args["correction"] is None
+                and args["correction"] is None
                 and all(t is not None and t.device == q.device and t.dtype == dtype
                         and t.shape == shape and t.is_contiguous() for t, dtype, shape in expected)):
             return ValidationResult.ok()
-    return ValidationResult.fail("qdata", "outside supported H3 Image W4 FP16 projection layout")
+    return ValidationResult.fail("qdata", "outside supported H3 Image W4 projection layouts")
 
 
 @lru_cache(maxsize=1)
@@ -44,6 +49,7 @@ def _registry():
 
     registry.register(BACKEND, sys.modules[__name__], {
         OP: FunctionConstraints(call_rules=(_eligible,)),
+        "w4a8_int8_linear": FunctionConstraints(call_rules=(image_w4_output.eligible,)),
         PACK_OP: FunctionConstraints(call_rules=(_eligible_pack,)),
     })
     return registry
@@ -57,10 +63,9 @@ def _repacker(device):
         with cupy.cuda.Device(device.index):
             packer = ImageRepack(cupy)
             packer.check_compatibility(device)
-        LOGGER.info("H3 Image W4 LoRA fast writeback ready on %s", device)
         return packer
     except Exception as exc:
-        LOGGER.warning("H3 Image W4 fast writeback unavailable on %s, using Comfy: %s", device, exc)
+        LOGGER.warning("H3 Image W4 fast writeback unavailable on %s, using Comfy: %s", device, type(exc).__name__)
         return None
 
 
@@ -100,6 +105,16 @@ class _Resources:
             self.kernel.compile()
             self.table = torch.arange(256, device=device, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
             self.rotation = _build_hadamard(256, device=device, dtype=torch.float16).T
+            self.float_kernel = None
+            try:
+                extra = cupy.RawKernel(source, "decode_w4_float", options=("--std=c++14",))
+                extra.compile()
+                self.float_rotation = _build_hadamard(256, device=device, dtype=torch.float32).T
+                self.float_kernel = extra
+            except Exception as error:
+                LOGGER.warning('W4 FP32 expansion unavailable, using Comfy (%s)', type(error).__name__)
+            from . import grouped_rotation
+            grouped_rotation.setup(self, 4)
             self.ready = torch.cuda.Event()
             self.ready.record(torch.cuda.current_stream(device))
 
@@ -113,7 +128,7 @@ def _setup(device):
         return _registry(), resources
     except Exception as exc:
         # Optional CuPy/NVRTC and kitchen registration are probed before any model work.
-        LOGGER.warning("H3 Image W4 fast decode unavailable on %s, using Comfy: %s", device, exc)
+        LOGGER.warning("H3 Image W4 fast decode unavailable on %s, using Comfy: %s", device, type(exc).__name__)
         return None
 
 
@@ -139,8 +154,15 @@ def dequantize_w4a8_int8_weight(qdata, s_rel, s_channel, codebook, **kwargs):
     cupy = resources.cupy
     rows, packed_cols = qdata.shape
     width = 2 * packed_cols
-    tile_rows = 1024
-    output = torch.empty((rows, width), device=qdata.device, dtype=torch.float16)
+    dtype = kwargs['output_dtype']
+    tile_rows = 512 if dtype == torch.float32 else 1024
+    kernel = resources.float_kernel if dtype == torch.float32 else resources.kernel
+    rotation = resources.float_rotation if dtype == torch.float32 else resources.rotation
+    output = torch.empty((rows, width), device=qdata.device, dtype=dtype)
+    if dtype == torch.float16:
+        from . import grouped_rotation
+        if grouped_rotation.run(resources, qdata, s_rel, s_channel, codebook, output):
+            return output
     scratch = output.new_empty((tile_rows, width))
     stream = torch.cuda.current_stream(qdata.device)
     with cupy.cuda.Device(qdata.device.index), cupy.cuda.ExternalStream(stream.cuda_stream):
@@ -151,8 +173,8 @@ def dequantize_w4a8_int8_weight(qdata, s_rel, s_channel, codebook, **kwargs):
                         s_rel.data_ptr() + start * s_rel.stride(0),
                         s_channel.data_ptr() + start * s_channel.element_size(),
                         codebook.data_ptr(), resources.table.data_ptr(), scratch.data_ptr())
-            resources.kernel(((count + 255) // 256,), (256,), tuple(map(np.uint64, pointers))
+            kernel(((count + 255) // 256,), (256,), tuple(map(np.uint64, pointers))
                              + (np.int32(count), np.int32(width)))
-            torch.mm(scratch[:length].view(-1, 256), resources.rotation,
+            torch.mm(scratch[:length].view(-1, 256), rotation,
                      out=output[start:start + length].view(-1, 256))
     return output

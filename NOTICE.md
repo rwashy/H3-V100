@@ -31,8 +31,10 @@ Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES. The applicable
 BSD-3-Clause license is included verbatim in licenses/CUTLASS_BSD-3-CLAUSE.txt
 and in the native source trees. This package does not distribute CuTeDSL.
 
-QK normalization/RoPE and scaled SwiGLU/store sources, their registrations, and
-the build scripts are included in the corresponding source package. PyTorch,
+QK normalization/RoPE, scaled SwiGLU/store, sparse attention and the
+additional SM70 and CPU helpers are supplied in the matching source archive.
+The weighted implementation adapts the sparse kernels and their registration
+for strided inputs, fixed budgets, query tiles and bias correction. PyTorch,
 the CUDA toolkit and the compiler are external build dependencies, not bundled
 toolchains.
 
@@ -53,7 +55,4 @@ and H3 integration are not the upstream Sol-Engine or EasyCache distributions;
 these references acknowledge the methods, not a claim that the underlying
 algorithms were invented by this project.
 
-The release-native source has removed uninstalled content-trajectory guidance,
-validation/debug entrypoints, and ideal/run experiments. The matching source
-archive includes the actual sources used for the distributed libraries and
-their dependent headers, with no private prompts, videos or research reports.
+See SOURCE.md for the v3.0.0 source archive and BUILD.md in that archive for build instructions.

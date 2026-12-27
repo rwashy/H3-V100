@@ -19,6 +19,11 @@ AUDIO_OVERWRITE_ACTIVE_KEY = 'v100_h3_fp32_audio_overwrite_active'
 PROTECTED_LAYERS = (0, 1, 40, 49)
 CALIBRATION_LAYERS = (2, 24, 32)
 STREAM_OUTPUT_KEY = 'v100_h3_sol_stream_output'
+MAX_SAMPLE_RATIO = 1.02
+
+def disqualifies_sol(ratio, finite):
+    """An invalid sample or a failed worst-case limit cannot be repaired by the mean."""
+    return not finite or not math.isfinite(ratio) or ratio > MAX_SAMPLE_RATIO
 
 class _MemoryBudgetExceeded(RuntimeError):
     pass

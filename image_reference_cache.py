@@ -68,11 +68,9 @@ class _ReferenceEncoder:
         self.vae = vae
         self.cache = cache
         self.generation = generation
-        self.events = []
 
     def encode(self, pixels):
-        value, event = self.cache.encode(self.vae, self.generation, pixels)
-        self.events.append(event)
+        value, _ = self.cache.encode(self.vae, self.generation, pixels)
         return value
 
     def __getattr__(self, name):
@@ -124,8 +122,6 @@ def install():
             return original(cls, clip, prompt, width, height, vae=vae, images=images)
         encoder = _ReferenceEncoder(vae, cache, generation)
         result = original(cls, clip, prompt, width, height, vae=encoder, images=images)
-        if encoder.events:
-            LOG.info("H3 image reference VAE [in slot order]: %s", ", ".join(encoder.events))
         return result
 
     conditioning._h3_reference_cache = True

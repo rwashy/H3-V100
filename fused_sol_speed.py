@@ -13,6 +13,7 @@ from .sol_range import CORRECTED_STREAM_CHUNK_TOKENS, CorrectedSolRangeStream, r
 from .exact_flash_range import make_exact_flash_range_stream
 from .runtime_memory import POLICY_KEY, request_cuda_headroom
 from .sol_calibration import AUDIO_OVERWRITE_ACTIVE_KEY, AUDIO_RANGES_KEY, CALIBRATION_LAYERS, HardSparseSpeedState, PROTECTED_LAYERS, STATE_KEY, STABLE_VBAR_KEY, STREAM_OUTPUT_KEY, _calibrate, _cuda_time, _MemoryBudgetExceeded
+from .sol_calibration import MAX_SAMPLE_RATIO, disqualifies_sol
 LOGGER = logging.getLogger('H3V100FusedSolSpeed')
 STABILITY_POLICY_KEY = 'v100_h3_sol_stability_policy'
 ADAPTIVE_BUDGET_POLICY_KEY = 'v100_h3_sol_adaptive_budget_policy'
@@ -179,6 +180,16 @@ def _sol_window_phase(state, transformer_options):
         return 'speed-precalibration'
     return 'outside'
 
+def has_future_sol_step(state, transformer_options):
+    """Only for routes that cannot activate until the next denoise step."""
+    if state.current_step is None or not state.step_count:
+        return True
+    step, count = int(state.current_step), int(state.step_count)
+    if not 0 <= step < count:
+        return True
+    end, _ = _effective_sol_end_percent(state, transformer_options)
+    return step + 1 < count and (step + 1) / max(1, count - 1) <= end
+
 def _first_active_step(state, transformer_options):
     if not state.step_count:
         return None
@@ -238,6 +249,10 @@ def dual_high_level_route(state, transformer_options, tokens):
             effective_end, audio_guard_active = _effective_sol_end_percent(state, transformer_options)
         return (DUAL_ROUTE_EXACT, 'outside-sol-window')
     if phase == 'speed-precalibration':
+        # Only the timed layers need primary-device Q/K/V. The other layers
+        # already return exact attention and can use the normal dual planner.
+        if block_index not in CALIBRATION_LAYERS:
+            return (DUAL_ROUTE_EXACT, 'precalibration-nonsample')
         return (DUAL_ROUTE_SOL, 'sol-precalibration')
     prefix_stop = int(transformer_options.get('v100_sol_attention_prefix_stop', 0))
     video_grid = transformer_options.get('v100_sol_h3_video_grid')
@@ -408,6 +423,9 @@ def _make_override(state, stable_override):
             admission = _take_cached_admission(state, signature)
             if admission is None:
                 admission = {'status': 'calibrating', 'admitted': False, 'tokens': int(q.shape[2]), 'tau': float(state.tau), 'stability_policy': stability_policy_tag, 'calibration_step': int(state.current_step), 'calibration_phase': _sol_window_phase(state, transformer_options), 'active_start_step': _first_active_step(state, transformer_options), 'calibration_layers': list(CALIBRATION_LAYERS), 'stream_output': bool(stream_output), 'stream_reason': stream_reason, 'estimated_full_intermediate_peak_mib': estimated_peak_mib, 'driver_free_mib': driver_free_mib, 'stream_chunk_tokens': CORRECTED_STREAM_CHUNK_TOKENS if stream_output else None, 'samples': []}
+            if admission['status'] == 'calibrating' and not has_future_sol_step(state, transformer_options):
+                # Never cache an unmeasured result across jobs. A valid cache hit above wins.
+                admission.update(status='ready', admitted=False, reason='no-later-step', skipped_timing=True)
             state.admissions[signature] = admission
         if admission['status'] == 'calibrating':
             if int(state.current_step) != int(admission['calibration_step']):
@@ -422,12 +440,18 @@ def _make_override(state, stable_override):
                 sample['route_density'] = density_holder.get('value')
                 admission['samples'].append(sample)
                 if len(admission['samples']) != len(CALIBRATION_LAYERS):
+                    if disqualifies_sol(sample['ratio'], sample['finite']):
+                        # An incomplete rejection is confined to this run and signature.
+                        admission.update(status='ready', admitted=False, reason='sample-veto',
+                                         skipped_timing=True)
+                        _release_adaptive_route_history(route_policy)
+                        _cleanup_rejected_calibration(q.device)
                     return
                 ratios = [float(value['ratio']) for value in admission['samples']]
                 finite = all((bool(value['finite']) for value in admission['samples']))
                 admission['mean_ratio'] = sum(ratios) / len(ratios)
                 admission['worst_ratio'] = max(ratios)
-                admission['admitted'] = bool(finite and admission['mean_ratio'] <= 1.0 - state.minimum_gain and (admission['worst_ratio'] <= 1.02))
+                admission['admitted'] = bool(finite and admission['mean_ratio'] <= 1.0 - state.minimum_gain and (admission['worst_ratio'] <= MAX_SAMPLE_RATIO))
                 admission['status'] = 'ready'
                 _store_cached_admission(state, signature, admission)
                 if not admission['admitted']:
@@ -471,7 +495,7 @@ def _make_override(state, stable_override):
             _cleanup_rejected_calibration(q.device)
             return exact_call()
         if int(state.current_step) == int(admission.get('calibration_step', -1)):
-            if admission.get('cache_hit', False) and int(block_index) in CALIBRATION_LAYERS:
+            if (admission.get('cache_hit') or admission.get('skipped_timing')) and int(block_index) in CALIBRATION_LAYERS:
                 # A cache hit skips timing, not the cold calibration's exact
                 # math path. Otherwise warm runs can switch full Flash to
                 # bounded dense attention at these layers under pressure.

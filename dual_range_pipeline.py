@@ -42,7 +42,23 @@ class PhaseTiming:
         return report
 
 
-def stage_secondary(part, pool, slot, device, *, profile=False):
+def _rows(buffer, count, width):
+    # Reuse the admitted pinned and device slots. Only transfer the peer's
+    # actual columns. Slicing a row-major slot by columns would add a stride.
+    if (not 0 < width <= buffer.shape[1] or not 0 < count <= buffer.shape[0]
+            or not buffer.is_contiguous() or buffer.dtype != torch.float32):
+        raise RuntimeError('W6A8 range outside admitted return storage')
+    return buffer.view(-1)[:count*width].view(count,width)
+
+
+def _wire(buffer, count, width, half):
+    view = _rows(buffer, count, width)
+    if half:
+        return view.view(torch.float16).view(-1)[:count*width].view(count, width)
+    return view
+
+
+def stage_secondary(part, pool, slot, device, *, profile=False, layout=None):
     """Called only by the secondary owner; return timing scalars, never tensors."""
     if profile:
         transfer_start = torch.cuda.Event(enable_timing=True)
@@ -52,7 +68,14 @@ def stage_secondary(part, pool, slot, device, *, profile=False):
     count = int(part.shape[0])
     if count > int(host.shape[0]):
         raise RuntimeError('secondary query range exceeds admitted host slot')
-    host[:count].copy_(part, non_blocking=True)
+    if layout is not None and part.dtype == torch.float16:
+        if layout.readout is not None or part.device != layout.device or part.shape != (count,layout.width):
+            raise RuntimeError('Unexpected W6A8 peer video rows')
+        _wire(host,count,layout.width,True).copy_(part, non_blocking=True)
+    elif layout is not None:
+        _rows(host,count,layout.width).copy_(layout.check(part), non_blocking=True)
+    else:
+        host[:count].copy_(part, non_blocking=True)
     if profile:transfer_end.record()
     torch.cuda.synchronize(device)
     return None if not profile else float(transfer_start.elapsed_time(transfer_end))
@@ -77,13 +100,16 @@ def _return_copy_stream(primary):
 
 def _run_ranges(*, tokens, primary, pool, returned, target, transaction,
                next_primary, next_secondary, submit, pipeline=True,
-               timing=None, secondary_timing=None,residual_sink=None, overlap_return=False):
+               timing=None, secondary_timing=None,residual_sink=None, overlap_return=False, layout=None):
     """Run bounded projected ranges, draining all work before error cleanup.
 
     No device-1 tensor or event may be returned by next_secondary. The callback
-    accepts a host slot index and returns only the range's (start, count).
+    accepts a host slot index and returns (start, count) with an optional half-wire flag.
     """
     slots = len(getattr(pool, 'partials', (pool.partial,)))
+    if slots == 1 and getattr(pool, 'attention_slots', None) == 1:
+        # The existing blocking path fences the single slot before reuse.
+        pipeline = False
     if pipeline and slots < 2:
         raise RuntimeError('dual pipeline requires two admitted pinned slots')
     copy_stream = None
@@ -94,6 +120,12 @@ def _run_ranges(*, tokens, primary, pool, returned, target, transaction,
         compute_stream = torch.cuda.current_stream(primary)
     pending = None
     fences = [None] * slots
+    merge = None
+    from . import fp8_relay
+    relay=isinstance(layout,fp8_relay.Return)
+    if (layout is None or relay) and torch.is_tensor(target) and target.is_cuda and residual_sink is None:
+        from . import dual_io
+        merge = dual_io.output_ops(target, residual_sink)
     cursor = 0
     slot = 0
     if timing is not None:timing.started = time.perf_counter()
@@ -106,7 +138,9 @@ def _run_ranges(*, tokens, primary, pool, returned, target, transaction,
             start, part = next_primary()
             if timing is not None:
                 pair[1].record();timing.primary_pairs.append(pair)
-            secondary_start, secondary_count = pending.result()
+            secondary_start, secondary_count, *wire = pending.result()
+            if wire and (layout is None or len(wire) != 1 or wire[0] is not True):
+                raise RuntimeError('Unexpected dual return format')
             pending = None
             if timing is not None:
                 timing.records.append(dict(secondary_timing()))
@@ -122,8 +156,14 @@ def _run_ranges(*, tokens, primary, pool, returned, target, transaction,
                 pending = submit(next_secondary, following)
             if timing is not None:
                 pair = timing.events();pair[0].record()
-            view = returned[:count]
-            host_rows = host_partial(pool, slot)[:count]
+            if layout is not None:
+                from .video_w6_native import INNER
+                width = INNER - layout.width
+                view = _wire(returned, count, width, bool(wire))
+                host_rows = _wire(host_partial(pool, slot), count, width, bool(wire))
+            else:
+                view = returned[:count]
+                host_rows = host_partial(pool, slot)[:count]
             if copy_stream is not None:
                 # One device return buffer: wait until the previous add has read it.
                 with torch.cuda.stream(copy_stream):
@@ -141,19 +181,30 @@ def _run_ranges(*, tokens, primary, pool, returned, target, transaction,
                     fences[slot] = fence
                 else:
                     torch.cuda.synchronize(primary)
-            part.add_(view)
+            if relay:
+                view=fp8_relay.project(layout,view,cursor)
+            merged = merge is not None and merge.merge(part, view, None, None, target[cursor:cursor+count])
+            if layout is not None and not relay:
+                part = layout.readout.joint(layout.check(part), view)
+            elif not merged:
+                part.add_(view)
             if copy_stream is not None:
                 consumed = compute_stream.record_event()
-            part.mul_(16.)
-            if residual_sink is None:target[cursor:cursor+count].copy_(part)
-            else:residual_sink.apply(cursor,part)
+            if not merged:
+                part.mul_(16.)
+                if residual_sink is None:target[cursor:cursor+count].copy_(part)
+                else:residual_sink.apply(cursor,part)
             transaction.mark_partial_target_write()
             if timing is not None:
                 pair[1].record();timing.transfer_pairs.append(pair)
             del part, view
             cursor += count
             if pipeline:slot = following
-        return None if timing is None else timing.finish()
+        if timing is None:
+            return None
+        report = timing.finish()
+        report['head_return'] = layout is not None
+        return report
     except BaseException:
         if pending is not None:
             try:pending.result()

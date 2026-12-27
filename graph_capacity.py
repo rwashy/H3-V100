@@ -35,18 +35,86 @@ def _trim_secondary_cache(index):
 
 
 def _candidate_heads(total, minimum):
-    """Search every supported split, preferring the least imbalanced work.
+    """Order the legal splits by balance before applying live constraints.
 
     The preliminary planner has no credit for graph-reusable QKV. Its chosen
     split therefore cannot define the feasible set of this acquired planner.
-    Both directions must remain available when either device is constrained.
+    A measured shortfall subsequently prunes the overloaded side.
     """
     return sorted(range(minimum, total-minimum+1),
                   key=lambda heads: (max(heads, total-heads), heads))
 
 
+def smaller_windows(runtime, tokens, req, admission):
+    """Reuse the acquired pair. No new tensors or graph allocations during planning.
+
+    Weighted SOL and Flash both consume the exact-range iterator. The legacy
+    SOL stream owns its own chunk size. It must keep its original contract.
+    """
+    if (admission.enabled or req.get('sol_route') or not req.get('attention_qkv_preallocated')
+            or admission.reason != 'no-two-device-capacity'):
+        return admission, req
+    current = (req['query_chunk'], req.get('audio_query_chunk', 512))
+    # Preserve full audio K/V traversal and each key tile's accumulation order.
+    # Only split independent queries. Keep QKV GEMMs at their usual size until
+    # the query window itself becomes smaller than the projection tile.
+    # Preserve the grouped 2048-row video readout and overlapped return for
+    # light pressure. Only narrow video when the audio tiles cannot cover it.
+    attempts = ((current[0], 256), (current[0], 128), (1536, 128),
+                (1024, 128), (768, 128), (512, 128))
+    last = admission
+    tried = {current}
+    for rows, audio in attempts:
+        if not req.get('audio_rows'):
+            audio = current[1]
+        if rows > current[0] or audio > current[1] or (rows,audio) in tried:
+            continue
+        tried.add((rows,audio))
+        trial = dict(req, query_chunk=rows, audio_query_chunk=audio)
+        last = runtime.prepare(tokens, **trial)
+        if last.enabled:
+            return last, trial
+        if last.reason != 'no-two-device-capacity':
+            break
+    # Keep the original request for any new split. A failed trial may
+    # guide direction but is never handed to the executor as a lease.
+    return last, req
+
+
+def _trim_for_projection(device, options, plan, owned_bytes, elements):
+    """Offer the first admitted graph extra cast space from idle cache only.
+
+    Growing the graph while preparing QKV may consume the remaining margin
+    before the FP8 readout checks driver-visible memory. Never count cached
+    bytes as free, evict weights, or make the optional fast path a requirement.
+    """
+    from . import runtime_memory as memory
+    from .fp8_output_projection import graph_projection_hint
+    state = options.get(memory.RUNTIME_KEY)
+    if state is None or state.get('projection_cache_checked'):
+        return False
+    hint = graph_projection_hint(options, elements)
+    if not hint:
+        return False
+    state['projection_cache_checked'] = True
+    if plan.primary_margin_bytes >= hint:
+        return False
+    target = max(0, plan.primary_required_bytes + plan.primary_reserve_bytes - owned_bytes) + hint
+    snap = memory.memory_snapshot(device)
+    missing = target - snap['free_bytes']
+    if missing <= 0 or missing > snap['reclaimable_bytes']:
+        return False
+    result = memory.request_cuda_headroom(
+        device, options, reason='fp8-graph-projection-cache',
+        required_free_bytes=target, snapshot=snap,
+        demand_bypass_cooldown=False, allow_vbar_release=False, preserve_overlap=True)
+    return result['performed']
+
+
 def acquire(state, primary, tokens, hidden, head_dim, options, requirements):
     from .runtime_memory import request_cuda_headroom
+    from . import fp8_shards
+    fp8_shards.guard(acquiring=True)
     initial = state._select_admission(primary, tokens, hidden, **requirements)
     old_runtime, old_admission, reason = initial
     if old_runtime is None:
@@ -57,17 +125,27 @@ def acquire(state, primary, tokens, hidden, head_dim, options, requirements):
     device = torch.device('cuda', primary)
     total_heads = 56
     minimum = int(requirements['attention_minimum_heads'])
-    # Prefer balanced work, then examine BOTH redistribution directions. Each
-    # candidate still needs fresh secondary/RAM checks and actual primary QKV.
+    # Prefer balanced work. Once a measured deficit excludes a direction,
+    # do not grow that shard. Each split still needs live GPU/RAM checks.
     candidates = _candidate_heads(total_heads, minimum)
     from .dual_time_balance import preferred_heads
     timed_preference=preferred_heads(total_heads,minimum,requirements.get('attention_cost_ms_per_head'),requirements.get('attention_cost_ms_fixed'))
-    if timed_preference is not None:candidates=[timed_preference]+candidates
+    soft = requirements.get('attention_preferred_heads')
+    if soft in candidates:
+        timed_preference = soft
+    if timed_preference in candidates:
+        candidates.remove(timed_preference)
+        candidates.insert(0, timed_preference)
+    else:
+        timed_preference = None
     if requirements.get('attention_primary_heads') is not None:
         candidates=[int(requirements['attention_primary_heads'])];timed_preference=None
     trimmed_secondary = False
+    low, high = minimum, total_heads - minimum
     for candidate_index, heads in enumerate(candidates):
-        timed_probe=timed_preference is not None and candidate_index==0
+        if not low <= heads <= high:
+            continue
+        timed_probe=timed_preference is not None and candidate_index==0 and heads != total_heads//2
         req = dict(requirements, attention_primary_heads=heads,
                    attention_qkv_preallocated=True)
         def potential_snapshot(index):
@@ -75,13 +153,14 @@ def acquire(state, primary, tokens, hidden, head_dim, options, requirements):
             # Only reject impossible physical geometry/RAM here. Both devices'
             # QKV will actually be acquired before admitting any computation.
             return replace(memory, free_bytes=memory.total_bytes)
-        def plan_potential():
-            return DualAdaptiveAdmission(primary, secondary,
-                gpu_snapshot=potential_snapshot, host_snapshot=state._host_snapshot,
-                performance_floor_tokens=state.performance_floor_tokens).prepare(tokens, **req)
-        potential = plan_potential()
+        potential_runtime = DualAdaptiveAdmission(primary, secondary,
+            gpu_snapshot=potential_snapshot, host_snapshot=state._host_snapshot,
+            performance_floor_tokens=state.performance_floor_tokens)
+        potential = potential_runtime.prepare(tokens, **req)
         if not potential.enabled:
-            continue  # Even nominal physical capacity or host staging cannot fit.
+            potential, req = smaller_windows(potential_runtime, tokens, req, potential)
+            if not potential.enabled:
+                continue
         required = potential.attention.primary_required_bytes + potential.attention.primary_reserve_bytes
         qkv = None
         try:
@@ -90,7 +169,9 @@ def acquire(state, primary, tokens, hidden, head_dim, options, requirements):
         except torch.cuda.OutOfMemoryError:
             pass
         if qkv is None:
-            if timed_probe:continue
+            if timed_probe:
+                high = min(high, heads-1)
+                continue
             request_cuda_headroom(device, options, reason='dual-graph-qkv',
                 required_free_bytes=required, minimum_reclaimable_mib=0,
                 honor_cooldown=False, allow_vbar_release=True)
@@ -98,16 +179,20 @@ def acquire(state, primary, tokens, hidden, head_dim, options, requirements):
                 qkv = tuple(torch.empty((1, heads, tokens, head_dim),
                                        dtype=torch.float16, device=device) for _ in range(3))
             except torch.cuda.OutOfMemoryError:
+                high = min(high, heads-1)
                 continue
         secondary_owner = None
         transferred = False
         try:
             secondary_owner = acquire_secondary(state, secondary, total_heads-heads, tokens, head_dim)
+            if secondary_owner is None and fp8_shards.release_for_workspace():
+                secondary_owner = acquire_secondary(state, secondary, total_heads-heads, tokens, head_dim)
             if secondary_owner is None and not trimmed_secondary and not timed_probe:
                 state._graph_executor.submit(_trim_secondary_cache, secondary).result()
                 trimmed_secondary = True
                 secondary_owner = acquire_secondary(state, secondary, total_heads-heads, tokens, head_dim)
             if secondary_owner is None:
+                low = max(low, heads+1)
                 continue
             owned_bytes = sum(t.numel() * t.element_size() for t in qkv)
             secondary_bytes = secondary_owner.nbytes
@@ -119,6 +204,28 @@ def acquire(state, primary, tokens, hidden, head_dim, options, requirements):
                 gpu_snapshot=owned_snapshot, host_snapshot=state._host_snapshot,
                 performance_floor_tokens=state.performance_floor_tokens)
             admission = runtime.prepare(tokens, **req)
+            # The worker pool may still own last block's input. Only credit
+            # storage we actually reacquire, then recheck the unchanged plan.
+            if (not admission.enabled and not req.get('sol_route')
+                    and req.get('attention_residual_backup_bytes', 0) > 0
+                    and admission.attention.primary_margin_bytes >= 0
+                    and -tokens * hidden * 2 <= admission.attention.secondary_margin_bytes < 0):
+                actual = state._graph_executor.submit(secondary_owner.reserve_input, hidden).result()
+                if actual:
+                    def including_input(index, credit=secondary_bytes + actual, original=owned_snapshot):
+                        return original(index, secondary_credit=credit)
+                    runtime = DualAdaptiveAdmission(primary, secondary,
+                        gpu_snapshot=including_input, host_snapshot=state._host_snapshot,
+                        performance_floor_tokens=state.performance_floor_tokens)
+                    admission = runtime.prepare(tokens, **req)
+            if (not admission.enabled and admission.attention.secondary_margin_bytes < 0
+                    and fp8_shards.release_for_workspace(-admission.attention.secondary_margin_bytes,
+                                                         admission.secondary.total_bytes)):
+                admission = runtime.prepare(tokens, **req)
+                # A released tensor need not become driver-visible memory.
+                if (not admission.enabled and admission.attention.secondary_margin_bytes < 0
+                        and fp8_shards.release_for_workspace()):
+                    admission = runtime.prepare(tokens, **req)
             if not admission.enabled and admission.attention.secondary_margin_bytes < 0 and not trimmed_secondary and not timed_probe:
                 state._graph_executor.submit(_trim_secondary_cache, secondary).result()
                 trimmed_secondary = True
@@ -129,10 +236,26 @@ def acquire(state, primary, tokens, hidden, head_dim, options, requirements):
                     minimum_reclaimable_mib=0, honor_cooldown=False,
                     allow_vbar_release=True)
                 admission = runtime.prepare(tokens, **req)
+            if not admission.enabled:
+                admission, req = smaller_windows(runtime, tokens, req, admission)
+            if admission.enabled and _trim_for_projection(
+                    device, options, admission.attention, owned_bytes, hidden * heads * head_dim):
+                # Revalidate both devices and host staging against actual free bytes.
+                admission = runtime.prepare(tokens, **req)
             if admission.enabled:
                 result = AcquiredQKV(qkv, secondary_owner)
                 transferred = True
                 return (runtime, admission, None), result, req
+            if admission.reason == 'no-two-device-capacity':
+                # Never grow a failed shard. A wider speculative allocation
+                # can stay in the active graph long after the probe returns.
+                if admission.attention.primary_margin_bytes < 0:
+                    high = min(high, heads-1)
+                if admission.attention.secondary_margin_bytes < 0:
+                    low = max(low, heads+1)
+            elif admission.reason == 'insufficient-host-staging':
+                # Staging grows with the secondary shard.
+                low = max(low, heads+1)
         finally:
             if not transferred:
                 release_secondary(state, secondary_owner)

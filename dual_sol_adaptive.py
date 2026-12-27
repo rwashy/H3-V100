@@ -6,7 +6,7 @@ import torch
 from .sol_adaptive_policy import AdaptiveBudgetState
 from .sol_adaptive_budget import bounded_equal_budget_route
 from .dual_runtime import _fatal_device_failure
-from .sol_calibration import CALIBRATION_LAYERS, _cuda_time
+from .sol_calibration import CALIBRATION_LAYERS, _cuda_time, MAX_SAMPLE_RATIO, disqualifies_sol
 
 LOGGER=logging.getLogger('H3V100DualAdaptiveSOL')
 TAG='head-local-native-nnz-t2-risk-a15-v1'
@@ -73,11 +73,13 @@ class CalibratedHeadLocalRouter:
     admitted: bool=False
     adaptive_calls: int=0
     base_calls: int=0
+    stop_reason: str | None=None
 
     def reset(self):
         self.budget.reset();self.signature=None;self.calibration_step=None
         self.samples.clear();self.status='calibrating';self.admitted=False
         self.adaptive_calls=self.base_calls=0
+        self.stop_reason=None
 
     def start_stream(self,q,k,v,config):
         from .sol_range import run_fused_sol_active
@@ -107,17 +109,35 @@ class CalibratedHeadLocalRouter:
             else:self.base_calls+=1
             return result
         if self.status=='failed':return base()
+        # Ready routers above may still earn a benefit on the last step.
+        if not config.get('adaptive_future',True):
+            self.stop_reason='no-later-step'
+            return base()
         if self.calibration_step is None:self.calibration_step=step
         if step!=self.calibration_step or block not in CALIBRATION_LAYERS or block in self.samples:return base()
         try:
             def candidate_probe():
-                stream,_density=candidate(probe=True)
+                stream,density=candidate(probe=True)
+                if self.budget.last_route_kind.startswith('base-'):
+                    # The planner already built an untouched base stream. Hand it to
+                    # the consumer once, even on a memory or capability veto.
+                    return stream,density
                 if self.budget.last_route_kind!='adaptive':
                     stream.close()
                     raise RuntimeError('adaptive preparation bypassed: '+self.budget.last_route_kind)
                 return _consume_probe(stream)
             value,candidate_ms=_cuda_time(candidate_probe,q.device)
+            if isinstance(value,tuple):
+                self.stop_reason=self.budget.last_route_kind
+                self.status='failed';self.admitted=False
+                self.budget.release_history()
+                self.base_calls+=1
+                return value
             finite=bool(torch.isfinite(value).all().item());del value
+            if not finite:
+                self.stop_reason='nonfinite-candidate'
+                # Use the single fallback below. A failing base build must propagate.
+                raise ValueError('non-finite adaptive calibration result')
             def exact_probe():
                 stream=make_exact_flash_range_stream(q,k,v,scale=common['scale'],chunk_tokens=common['stream_chunk_tokens'],
                     audio_ranges=common['audio_ranges'],audio_overwrite_active=common['audio_overwrite_active'])
@@ -126,12 +146,14 @@ class CalibratedHeadLocalRouter:
             finite=finite and bool(torch.isfinite(value).all().item());del value
             ratio=candidate_ms/max(exact_ms,1e-6)
             self.samples[block]={'candidate_ms':candidate_ms,'exact_ms':exact_ms,'ratio':ratio,'finite':finite}
-            if len(self.samples)==len(CALIBRATION_LAYERS):
+            if disqualifies_sol(ratio,finite):
+                self.stop_reason='sample-veto'
+                self.status='ready';self.admitted=False
+                self.budget.release_history()
+            elif len(self.samples)==len(CALIBRATION_LAYERS):
                 ratios=[sample['ratio'] for sample in self.samples.values()]
-                self.admitted=all(sample['finite'] for sample in self.samples.values()) and sum(ratios)/len(ratios)<=1-self.minimum_gain and max(ratios)<=1.02
+                self.admitted=all(sample['finite'] for sample in self.samples.values()) and sum(ratios)/len(ratios)<=1-self.minimum_gain and max(ratios)<=MAX_SAMPLE_RATIO
                 self.status='ready'
-                LOGGER.info('H3 dual adaptive SOL local calibration: device=%s heads=%d admitted=%s mean_ratio=%.3f worst_ratio=%.3f',
-                    q.device,q.shape[1],self.admitted,sum(ratios)/len(ratios),max(ratios))
                 if not self.admitted:self.budget.release_history()
         except Exception as error:
             if _fatal_device_failure(error):raise

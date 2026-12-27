@@ -4,6 +4,8 @@ WEIGHT_PROFILE_OPTION_KEY = 'v100_h3_weight_profile'
 INT8_CONVROT_PROFILE = 'int8_convrot'
 FP8_E4M3_PROFILE = 'fp8_e4m3_scaled'
 W6A8_PROFILE = 'w6a8_convrot_g32'
+W4A8_IMAGE_PROFILE = 'w4a8_image_convrot_g16'
+WINDOWED_VIDEO_PROFILES = (FP8_E4M3_PROFILE, W6A8_PROFILE)
 _BLOCK_COUNT = 50
 _PROJECTIONS = (('attn', 'qkv_proj'), ('attn', 'out_proj'), ('mlp', 'fc1'), ('mlp', 'fc2'))
 
@@ -85,6 +87,10 @@ def qkv_native_reserve_bytes(options, *, extreme: bool) -> int:
     extreme margin.  INT8-ConvRot retains the previously validated floors.
     """
     profile = weight_profile_from_options(options)
+    if profile == W6A8_PROFILE:
+        from .video_w6_decode import active
+        if active():
+            return (1536 if extreme else 1024) * 1024 ** 2
     if profile == FP8_E4M3_PROFILE:
         mib = 1536 if extreme else 1024
     else:
@@ -102,6 +108,16 @@ def dual_attention_decode_extra_bytes(profile, *, heads=56, head_dim=128, hidden
     """
     if profile == FP8_E4M3_PROFILE:
         return 0
+    if profile == W6A8_PROFILE:
+        if min(heads, head_dim, hidden) <= 0:
+            raise ValueError('Invalid dual attention geometry')
+        from .video_w6_decode import active
+        # The planner already reserves 3 bytes per dense QKV element.
+        # The G32 source is < 0.79 B, FP16 output is 2 B. Include extra
+        # room for a rotation tile, staging and the portable 256-row path.
+        # Outside our scope the eager decoder can peak at 15 B/element.
+        extra = 0 if active() else 12 * 3 * heads * head_dim * hidden
+        return extra + 128 * 1024**2
     if profile != INT8_CONVROT_PROFILE:
         raise ValueError(f'Unsupported dual attention weight profile: {profile!r}')
     if min(heads, head_dim, hidden) <= 0:

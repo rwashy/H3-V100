@@ -37,6 +37,18 @@ def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options):
     return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
 
 
+def grouped_block(self, x, t_emb, mod_segments, rope_freqs, transformer_options, attention=None):
+    """Reviewed DiTBlock forward. Reuse one MLP context across all modulation segments."""
+    from comfy.ldm.minimax.model import _mod_gate, _mod_scale_shift
+    from .fp8_residual import finish
+    attention = self.attn if attention is None else attention
+    shift_a, scale_a, gate_a, shift_m, scale_m, gate_m = self.adaln_proj(t_emb)
+    h = _mod_scale_shift(self.norm1(x), shift_a, scale_a, mod_segments)
+    x = _mod_gate(x, gate_a, attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options), mod_segments)
+    del h
+    return finish(self, x, shift_m, scale_m, gate_m, mod_segments, transformer_options)
+
+
 def tiled_w6_block(self, x, t_emb, mod_segments, rope_freqs, transformer_options, attention=None, *, rows=8192):
     """Keep full-context attention and finish the token-independent MLP one tile at a time."""
     from comfy.ldm.minimax.model import _mod_gate, _mod_scale_shift

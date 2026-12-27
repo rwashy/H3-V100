@@ -9,6 +9,31 @@ LOGGER = logging.getLogger('H3V100ExactFlashRange')
 DEFAULT_CHUNK_TOKENS = 2048
 MIN_RETRY_CHUNK_TOKENS = 64
 
+def _query_window(start, limit, tokens, audio_blocks, index):
+    # Both Flash producers feed the same GEMM shapes. A memory retry can
+    # still lower the limit, even after the first windows have been consumed.
+    while index < len(audio_blocks) and audio_blocks[index][1] * 64 <= start:
+        index += 1
+    stop = min(tokens, start + limit)
+    if index == len(audio_blocks):
+        return stop - start, False, index
+    first, last = audio_blocks[index]
+    audio = first * 64 <= start
+    return min(stop, (last if audio else first) * 64) - start, audio, index
+
+
+def full_output_chunks(out, audio_ranges, chunk_tokens=DEFAULT_CHUNK_TOKENS):
+    """Read views of the actual whole result. Do not rerun attention."""
+    tokens = out.size(1)
+    chunk_tokens = max(64, int(chunk_tokens) // 64 * 64)
+    blocks = _full_audio_query_block_ranges(audio_ranges, tokens, 64)
+    start = index = 0
+    while start < tokens:
+        rows, _, index = _query_window(start, chunk_tokens, tokens, blocks, index)
+        yield start, out[:, start:start + rows]
+        start += rows
+
+
 def _is_memory_error(error):
     if isinstance(error, torch.cuda.OutOfMemoryError):
         return True
@@ -90,21 +115,16 @@ class ExactFlashRangeStream:
         failure = None
         try:
             while start < self.tokens:
-                while skip_index < len(self.audio_block_ranges) and self.audio_block_ranges[skip_index][1] * 64 <= start:
-                    skip_index += 1
-                skip_range = self.audio_block_ranges[skip_index] if skip_index < len(self.audio_block_ranges) else None
-                skip_start = skip_range[0] * 64 if skip_range else self.tokens
-                skip_stop = min(skip_range[1] * 64, self.tokens) if skip_range else self.tokens
-                is_audio = bool(skip_range is not None and skip_start <= start < skip_stop)
+                count, is_audio, skip_index = _query_window(
+                    start, active_chunk, self.tokens, self.audio_block_ranges, skip_index)
                 if is_audio:
-                    count = min(active_chunk, skip_stop - start)
                     batch, heads, _tokens, width = self.q.shape
                     out = torch.empty_strided((batch, heads, count, width), (heads * count * width, width, heads * width, 1), dtype=self.q.dtype, device=self.q.device).zero_()
                     lse = torch.zeros((batch, heads, count), dtype=torch.float32, device=self.q.device)
                     yield (start, out, lse)
+                    del out, lse
                     start += count
                     continue
-                count = min(active_chunk, skip_start - start, self.tokens - start)
                 try:
                     timing_start = timing_end = None
                     if self._timing_callback is not None:
@@ -123,6 +143,7 @@ class ExactFlashRangeStream:
                     torch.cuda.empty_cache()
                     continue
                 yield (start, out, lse)
+                del out, lse
                 start += count
         except BaseException as error:
             failure = error

@@ -18,12 +18,12 @@ REFERENCE_STEPS = 20
 CACHE_CHUNK_ELEMENTS = 2 * 1024 * 1024
 HISTORY_TENSOR_FIELDS = ('previous_x_video', 'previous_x_audio', 'previous_output_video', 'previous_output_audio', 'previous_video_norm', 'previous_video_frame_norm', 'previous_audio_norm', 'video_rate', 'video_frame_rate', 'audio_rate', 'cumulative_video', 'cumulative_video_frame', 'cumulative_audio')
 
-def _video_per_frame_abs_mean(tensor: torch.Tensor) -> torch.Tensor:
+def _per_frame_mean(tensor: torch.Tensor) -> torch.Tensor:
     """Reduce H3 [B,C,T,H,W] video values while preserving latent time."""
     if tensor.ndim < 3:
-        return tensor.abs().reshape(-1)
+        return tensor.reshape(-1)
     reduce_dims = tuple((index for index in range(tensor.ndim) if index != 2))
-    return tensor.abs().mean(dim=reduce_dims)
+    return tensor.mean(dim=reduce_dims)
 
 @dataclass(frozen=True)
 class QuantizedTensor:
@@ -89,12 +89,12 @@ class VideoCache:
 
 @dataclass(frozen=True)
 class AVCacheEntry:
-    video: VideoCache
+    video: VideoCache | None
     audio_fp32: torch.Tensor
 
     @property
     def storage_bytes(self) -> int:
-        return self.video.storage_bytes + self.audio_fp32.numel() * self.audio_fp32.element_size()
+        return (self.video.storage_bytes if self.video is not None else 0) + self.audio_fp32.numel() * self.audio_fp32.element_size()
 
 def _encode_video_difference(output: torch.Tensor, input_: torch.Tensor, storage: str, group_size: int) -> tuple[VideoCache, float | None, int]:
     """Encode output-input without a complete FP32 delta or decode copy."""
@@ -194,6 +194,7 @@ class H3EasyCacheState:
     cumulative_video_frame: torch.Tensor | None = None
     cumulative_audio: torch.Tensor | None = None
     force_refresh_next: bool = False
+    _next_ordinal: int | None = field(default=None, init=False)
     current_sigma_key: str | None = None
     current_step_decision: str | None = None
     current_step_had_candidate: bool = False
@@ -222,7 +223,8 @@ class H3EasyCacheState:
         self._configure_step_policy()
 
     def clone_config(self) -> 'H3EasyCacheState':
-        return H3EasyCacheState(mode=self.mode, refresh_backend=self.refresh_backend, video_threshold=self.video_threshold, video_frame_p95_threshold=self.video_frame_p95_threshold, audio_threshold=self.audio_threshold, start_percent=self.start_percent, end_percent=self.end_percent, subsample_factor=self.subsample_factor, video_storage=self.video_storage, int8_group_size=self.int8_group_size, memory_limit_mib=self.memory_limit_mib, quality_profile=self.quality_profile)
+        from .easycache_forecast import ForecastState
+        return ForecastState(mode=self.mode, refresh_backend=self.refresh_backend, video_threshold=self.video_threshold, video_frame_p95_threshold=self.video_frame_p95_threshold, audio_threshold=self.audio_threshold, start_percent=self.start_percent, end_percent=self.end_percent, subsample_factor=self.subsample_factor, video_storage=self.video_storage, int8_group_size=self.int8_group_size, memory_limit_mib=self.memory_limit_mib, quality_profile=self.quality_profile)
 
     def _configure_step_policy(self) -> None:
         """Resolve cache strength from the actual denoising schedule length.
@@ -298,7 +300,18 @@ class H3EasyCacheState:
             self.schedule_ordinals[f'{sigma:.12g}'] = ordinal
         self._configure_step_policy()
 
+    def _set_sampler(self, sampler):
+        # Only standard Euler without churn evaluates each boundary once.
+        # Unknown samplers and programmatic callers retain full refreshes.
+        from comfy.k_diffusion import sampling
+        from comfy.samplers import KSAMPLER
+        if (type(sampler) is KSAMPLER and sampler.sampler_function is sampling.sample_euler
+                and not sampler.extra_options.get('s_churn') and self.step_count
+                and len(self.schedule_ordinals) == self.step_count):
+            self._next_ordinal = 0
+
     def clear_runtime(self) -> None:
+        self._next_ordinal = None
         self._clear_prediction_tensors()
         self.first_uuid = None
         self.force_refresh_next = False
@@ -357,7 +370,7 @@ class H3EasyCacheState:
         return value[..., ::factor].detach().clone()
 
     def _can_apply(self, uuids: tuple[str, ...]) -> bool:
-        return bool(uuids) and all((value in self.caches for value in uuids))
+        return bool(uuids) and all(key in self.caches and self.caches[key].video is not None for key in uuids)
 
     def _begin_sigma(self, sigma: float | None) -> None:
         sigma_key = None if sigma is None else f'{float(sigma):.12g}'
@@ -369,19 +382,16 @@ class H3EasyCacheState:
         self.current_step_decision = None
         self.current_step_had_candidate = False
 
+    def _write_audio(self, dst, source, key, options):
+        dst.copy_(source).add_(self.caches[key].audio_fp32.to(dst))
+
     def _apply(self, video: torch.Tensor, audio: torch.Tensor, uuids: tuple[str, ...], options=None):
         video_out = video.clone()
-        audio_out = audio.clone()
-        decode_peak = 0
+        audio_out = torch.empty_like(audio)
         for index, key in enumerate(uuids):
-            video_slice = self._slice_uuid(video_out, uuids, index)
-            audio_slice = self._slice_uuid(audio_out, uuids, index)
-            entry = self.caches[key]
-            entry.video.add_to_(video_slice)
-            audio_slice.add_(entry.audio_fp32.to(device=audio_slice.device, dtype=audio_slice.dtype))
-            video_chunk = min(int(video_slice.numel()), CACHE_CHUNK_ELEMENTS) * 4
-            audio_chunk = int(audio_slice.numel()) * max(0, int(audio_slice.element_size()))
-            decode_peak = max(decode_peak, video_chunk, audio_chunk)
+            self.caches[key].video.add_to_(self._slice_uuid(video_out, uuids, index))
+            self._write_audio(self._slice_uuid(audio_out, uuids, index),
+                              self._slice_uuid(audio, uuids, index), key, options)
         return [video_out, audio_out]
 
     def _cache_outputs(self, video_output: torch.Tensor, audio_output: torch.Tensor, video_input: torch.Tensor, audio_input: torch.Tensor, uuids: tuple[str, ...]) -> None:
@@ -414,15 +424,19 @@ class H3EasyCacheState:
         if reason is not None:
             self._disable_cache(reason)
             return
+        # Keep the original admission budget and the audio history. Outside
+        # the next hit window an exact refresh replaces this video unread.
+        encode = self._next_ordinal is None or self._inside_window(self._next_ordinal)
         updated = {}
-        old_bytes = sum((value.storage_bytes for value in self.caches.values()))
         update_transient_peak = 0
         for index, key in enumerate(uuids):
             video_out = self._slice_uuid(video_output, uuids, index)
             video_in = self._slice_uuid(video_input, uuids, index)
             audio_out = self._slice_uuid(audio_output, uuids, index)
             audio_in = self._slice_uuid(audio_input, uuids, index)
-            video_cache, quant_error, transient_bytes = _encode_video_difference(video_out, video_in, self.video_storage, self.int8_group_size)
+            video_cache, transient_bytes = None, 0
+            if encode:
+                video_cache, _, transient_bytes = _encode_video_difference(video_out, video_in, self.video_storage, self.int8_group_size)
             audio_diff = torch.empty(tuple(audio_out.shape), dtype=torch.float32, device=audio_out.device)
             torch.sub(audio_out.detach(), audio_in.detach(), out=audio_diff)
             updated[key] = AVCacheEntry(video_cache, audio_diff)
@@ -443,7 +457,9 @@ class H3EasyCacheState:
         return (steady_bytes, update_transient_peak)
 
     def execute(self, executor, args, kwargs, options):
-        if self.disabled_reason is not None:
+        # No eligible denoise step means even a first refresh would only allocate
+        # prediction samples and encode deltas which can never be consumed.
+        if self.disabled_reason is not None or self.effective_window_end_step is None:
             return self._execute_uncached(executor, args, kwargs, options)
         completed = []
         model_failed = False
@@ -496,6 +512,9 @@ class H3EasyCacheState:
         sigma = _sigma_value(options)
         self._begin_sigma(sigma)
         ordinal = self._ordinal(sigma)
+        if self._next_ordinal is not None:
+            self._next_ordinal = (ordinal + 1 if ordinal == self._next_ordinal
+                                  and uuids == (self.first_uuid,) else None)
         if ordinal is not None and ordinal == self.step_count - 1:
             self._clear_prediction_tensors()
             self.current_step_decision = 'refresh'
@@ -514,8 +533,10 @@ class H3EasyCacheState:
         predicted_video_frame_change = None
         predicted_video_frame_p95 = None
         if input_video_sample is not None and self.previous_x_video is not None:
-            input_video_change = (input_video_sample - self.previous_x_video).abs().mean()
-            input_video_frame_change = _video_per_frame_abs_mean(input_video_sample - self.previous_x_video)
+            abs_delta = (input_video_sample - self.previous_x_video).abs()
+            input_video_change = abs_delta.mean()
+            input_video_frame_change = _per_frame_mean(abs_delta)
+            del abs_delta
         if input_audio_sample is not None and self.previous_x_audio is not None:
             input_audio_change = (input_audio_sample - self.previous_x_audio).abs().mean()
         if input_video_change is not None and input_audio_change is not None and (self.video_rate is not None) and (self.audio_rate is not None) and (self.previous_video_norm is not None) and (self.previous_audio_norm is not None):
@@ -557,13 +578,15 @@ class H3EasyCacheState:
         video_output, audio_output = outputs
         if is_lead_call and input_video_change is not None and (self.previous_output_video is not None):
             output_video_sample = self._subsample_video(video_output, uuids)
-            output_video_change = (output_video_sample - self.previous_output_video).abs().mean()
+            abs_delta = (output_video_sample - self.previous_output_video).abs()
+            output_video_change = abs_delta.mean()
             if float(input_video_change.item()) > 1e-12:
                 self.video_rate = output_video_change / input_video_change
             if input_video_frame_change is not None:
-                output_video_frame_change = _video_per_frame_abs_mean(output_video_sample - self.previous_output_video)
+                output_video_frame_change = _per_frame_mean(abs_delta)
                 fallback_rate = self.video_rate if self.video_rate is not None else torch.ones((), device=output_video_frame_change.device)
                 self.video_frame_rate = torch.where(input_video_frame_change > 1e-12, output_video_frame_change / input_video_frame_change.clamp_min(1e-12), fallback_rate.expand_as(output_video_frame_change))
+            del abs_delta
         elif is_lead_call:
             output_video_sample = self._subsample_video(video_output, uuids)
         else:
@@ -588,8 +611,9 @@ class H3EasyCacheState:
             self.previous_x_audio = input_audio_sample
             self.previous_output_video = output_video_sample
             self.previous_output_audio = output_audio_sample
-            self.previous_video_norm = output_video_sample.abs().mean().clamp_min(1e-08)
-            self.previous_video_frame_norm = _video_per_frame_abs_mean(output_video_sample).clamp_min(1e-08)
+            absolute = output_video_sample.abs()
+            self.previous_video_norm = absolute.mean().clamp_min(1e-08)
+            self.previous_video_frame_norm = _per_frame_mean(absolute).clamp_min(1e-08)
             self.previous_audio_norm = output_audio_sample.abs().mean().clamp_min(1e-08)
             self.cumulative_video = None
             self.cumulative_video_frame = None
@@ -629,6 +653,9 @@ def h3_easycache_outer_sample_wrapper(executor, *args, **kwargs):
         sigmas = args[3]
     state.prepare_run(sigmas)
     try:
+        sampler = kwargs.get('sampler', args[2] if len(args) > 2 else None)
+        if sampler is not None:
+            state._set_sampler(sampler)
         result = executor(*args, **kwargs)
         return result
     except BaseException as error:

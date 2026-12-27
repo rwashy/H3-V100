@@ -1,7 +1,7 @@
 """Two-V100 exact and calibrated adaptive-Sol adapter for the main optimize node.
 
 It composes with the validated H3 V100 mixed-precision patch and uses ComfyUI
-once to prepare each FP8 or INT8-ConvRot/LoRA
+once to prepare each FP8, W6A8 or INT8-ConvRot/LoRA
 projection on the primary device, and then runs independent head shards on two
 V100s.  All cross-device traffic is explicitly staged through pinned CPU RAM.
 """
@@ -16,8 +16,8 @@ import threading
 import types
 import torch
 import torch.nn.functional as F
-from . import fp8_output_projection as fp8_output
-from .weight_profile import FP8_E4M3_PROFILE, INT8_CONVROT_PROFILE, dual_attention_decode_extra_bytes, weight_profile_from_options
+from . import fp8_output_projection as fp8_output, io_native, dual_io
+from .weight_profile import FP8_E4M3_PROFILE, INT8_CONVROT_PROFILE, W6A8_PROFILE, WINDOWED_VIDEO_PROFILES, dual_attention_decode_extra_bytes, weight_profile_from_options
 from .dual_runtime import DualAdaptiveAdmission, HostMemory, OperationTransaction, system_host_memory, torch_device_memory, validate_dual_v100_pair
 LOGGER = logging.getLogger('H3V100DualExactAttention')
 OPTION_KEY = 'v100_h3_dual_exact_attention_state'
@@ -34,6 +34,12 @@ RESOURCE_REPROBES_PER_SAMPLE = 2
 DEFAULT_DUAL_FLOOR = 16384
 SXM2_16GB_FP8_FLOOR = 12800
 SXM2_16GB_BASE_FLASH_FLOOR = 12400
+# On the measured SXM2 pair a joint A8 readout pays off earlier than
+# the merged floating projection. Never infer this from adapter names.
+SXM2_16GB_W6_BASE_FLOOR = 12288
+# Twenty-step Flash runs with staged inputs and native peer video returns.
+SXM2_16GB_W6_NATIVE_FLOOR = 10000
+SXM2_16GB_W6_PATCHED_FLOOR = 12800
 _DUAL_RUN_LOCK = threading.Lock()
 from .dual_runtime import _fatal_device_failure
 from .dual_time_balance import TimeBalanceState
@@ -51,13 +57,26 @@ class _ProbeUnavailable(RuntimeError):
     pass
 
 def _dual_performance_floor(weight_profile, *, options=None, model_patches=None):
-    """Choose the measured FP8 floor once when constructing the dual model."""
-    if weight_profile != FP8_E4M3_PROFILE or sys.platform != 'win32':
+    """Use measured speed floors only on the tested pair and allocator."""
+    if weight_profile not in (FP8_E4M3_PROFILE, W6A8_PROFILE) or sys.platform != 'win32':
         return DEFAULT_DUAL_FLOOR
     try:
         if (torch.cuda.device_count() == 2
                 and torch.cuda.get_allocator_backend().lower() == 'cudamallocasync'
                 and all(torch.cuda.get_device_name(i).upper().endswith('V100-SXM2-16GB') for i in (0, 1))):
+            if weight_profile == W6A8_PROFILE:
+                if not isinstance(model_patches, dict):
+                    return DEFAULT_DUAL_FLOOR
+                if model_patches:
+                    return SXM2_16GB_W6_PATCHED_FLOOR
+                from . import dual_staging
+                from .sol_attention import MODE_FLASH
+                from .video_w6_native import OPTION as W6_NATIVE
+                if (isinstance(options, dict) and options.get(SELECTED_BACKEND_KEY) == MODE_FLASH
+                        and options.get(dual_staging.OPTION, dual_staging.DEFAULT) and dual_staging.HALF_WIRE
+                        and options.get(W6_NATIVE, True) and options.get('v100_h3_w6_shared_readout', True)):
+                    return SXM2_16GB_W6_NATIVE_FLOOR
+                return SXM2_16GB_W6_BASE_FLOOR
             from .h3_easycache import STATE_KEY as EASYCACHE_STATE_KEY
             from .sol_attention import MODE_FLASH
             if (options is not None and options.get(SELECTED_BACKEND_KEY) == MODE_FLASH
@@ -151,6 +170,9 @@ class DualAttentionRetry(RuntimeError):
         self.devices = tuple((int(value) for value in devices))
         self.on_recovery = on_recovery
 
+class _RetryWithResidualCheckpoint(RuntimeError):
+    """Release the first normalized input before re-admitting the same block."""
+
 class _DualAdmissionFallback(RuntimeError):
     """Leave the dual transaction before invoking the single-device path."""
 
@@ -217,7 +239,7 @@ def _copy_via_host(source, destination, host_view):
     destination.copy_(host_view, non_blocking=True)
     torch.cuda.synchronize(destination.device)
 
-def _stage_tensor(source, destination_device, pool, *, use_input=False):
+def _stage_tensor(source, destination_device, pool, *, use_input=False, options=None):
     shape = tuple((int(value) for value in source.shape))
     if use_input:
         if source.ndim != 2 or shape[1] != pool.hidden or shape[0] > pool.input_chunk:
@@ -226,10 +248,32 @@ def _stage_tensor(source, destination_device, pool, *, use_input=False):
     else:
         host = pool.raw_view(source.dtype, shape)
     destination = torch.empty(shape, dtype=source.dtype, device=destination_device)
+    if not use_input and options is not None:
+        from . import dual_staging
+        pair = dual_staging.slots(pool, source, options)
+        if pair is not None:
+            dual_staging.stage_direct(source, destination, pair)
+            return destination
     _copy_via_host(source, destination, host)
     return destination
 
-def _stage_rope(rope, destination_device, pool):
+def _peer_qkv(attention,weight,start,device,pool,options,plan):
+    from . import fp8_shards
+    heads=int(attention.heads)
+    access=fp8_shards.request(attention.qkv_proj,weight,heads-start,device,options,plan)
+    if access is None:
+        source=weight if not start else qkv_head_rows(weight,start,heads,heads,int(attention.head_dim))
+    else:source=access.missing(weight)
+    new=None if source is None else _stage_tensor(source,device,pool,options=options)
+    if access is None:return new
+    result=access.combine(new)
+    if access.previous and access.previous!=access.heads:torch.cuda.current_stream(device).synchronize()
+    return result
+
+def _stage_rope(rope, destination_device, pool, options=None):
+    from . import qkv_pipeline
+    table,hit=qkv_pipeline.rope(rope,destination_device,options or {})
+    if hit:return table.value
     destination = torch.empty_like(rope, device=destination_device)
     tokens = int(rope.shape[1])
     for start in range(0, tokens, pool.input_chunk):
@@ -238,14 +282,22 @@ def _stage_rope(rope, destination_device, pool):
         shape = tuple((int(value) for value in source.shape))
         host = pool.raw_view(source.dtype, shape)
         _copy_via_host(source, destination[:, start:stop], host)
+    if table is not None:
+        table.value=destination
+        qkv_pipeline.remember(table)
     return destination
 
-def _stage_scaled_input(value, destination_device, pool):
+def _stage_scaled_input(value, destination_device, pool, options=None):
+    from . import dual_staging
     destination = torch.empty_like(value, dtype=torch.float16, device=destination_device)
+    pair = dual_staging.slots(pool, value, options or {})
+    if pair is not None:
+        dual_staging.stage_direct(value, destination, pair)
+        return destination
     tokens = int(value.shape[0])
     for start in range(0, tokens, pool.input_chunk):
         stop = min(tokens, start + pool.input_chunk)
-        source = value[start:stop].mul(1.0 / 16.0).half()
+        source = value[start:stop] if value.dtype == torch.float16 else value[start:stop].mul(1.0 / 16.0).half()
         _copy_via_host(source, destination[start:stop], pool.input[:stop - start])
         del source
     return destination
@@ -263,7 +315,8 @@ def _normalize_rope(q, k, rope, q_weight, k_weight, epsilon):
     q, k = comfy.quant_ops.ck.rms_rope_split_half(q, k, rope, q_weight, k_weight, epsilon=float(epsilon), rot_dim=rot)
     return (q.half(), k.half())
 
-def _local_qkv_chunk(attention, value, qkv_weight, q_weight, k_weight, rope, local_heads, *, already_scaled):
+def _local_qkv_chunk(attention, value, qkv_weight, q_weight, k_weight, rope, local_heads, *,
+                     already_scaled, destinations=None, start=0, first_head=0):
     device = qkv_weight.device
     torch.cuda.set_device(device)
     head_dim = int(attention.head_dim)
@@ -272,6 +325,15 @@ def _local_qkv_chunk(attention, value, qkv_weight, q_weight, k_weight, rope, loc
         source = source.mul(1.0 / 16.0).half()
     projected = F.linear(source, qkv_weight)
     width = int(local_heads) * head_dim
+    if (destinations is not None and io_native.ENABLE_QKV and head_dim == 128
+            and rope is not None and projected.dtype == torch.float16 and projected.ndim == 2
+            and projected.size(1) == 3 * width and len(destinations) == 3
+            and q_weight is not None and k_weight is not None):
+        ops = io_native.qk_ops(device)
+        if ops is not None and ops.qkv_out(projected, rope, q_weight, k_weight, *destinations,
+                                           start, first_head, float(attention.q_norm.eps)):
+            # The shard has already been written to the final [B,H,T,D] buffers.
+            return None
     q, k, v = projected.split(width, dim=-1)
     count = int(value.shape[0])
     q = q.view(1, count, local_heads, head_dim).float()
@@ -300,9 +362,16 @@ def _local_qkv(attention, value, qkv_weight, q_weight, k_weight, rope, local_hea
         q_out, k_out, v_out = outputs
         if any(t.shape != (1, local_heads, tokens, head_dim) or t.dtype != torch.float16 or t.device != device for t in outputs):
             raise RuntimeError('acquired QKV workspace does not match the execution plan')
+    destinations = (q_out, k_out, v_out)
     for start in range(0, tokens, query_chunk):
         stop = min(tokens, start + query_chunk)
-        q, k, v = _local_qkv_chunk(attention, value[start:stop], qkv_weight, q_weight, k_weight, None if rope is None else rope[:, start:stop], local_heads, already_scaled=already_scaled)
+        chunk = _local_qkv_chunk(attention, value[start:stop], qkv_weight, q_weight, k_weight,
+                                 None if rope is None else rope[:, start:stop], local_heads,
+                                 already_scaled=already_scaled, destinations=destinations, start=start)
+        if chunk is None:
+            continue
+        q, k, v = chunk
+        del chunk
         q_out[:, :, start:stop].copy_(q)
         k_out[:, :, start:stop].copy_(k)
         v_out[:, :, start:stop].copy_(v)
@@ -310,12 +379,12 @@ def _local_qkv(attention, value, qkv_weight, q_weight, k_weight, rope, local_hea
     torch.cuda.synchronize(device)
     return (q_out, k_out, v_out)
 
-def _local_audio(qkv, audio_ranges, heads, head_dim, key_chunk):
+def _local_audio(qkv, audio_ranges, heads, head_dim, key_chunk, max_query_chunk=512):
     if not audio_ranges:
         return ()
     from .h3_mixed_precision import _streaming_audio_attention
     q, k, v = qkv
-    return _streaming_audio_attention(q, k, v, audio_ranges, heads, head_dim, key_chunk=key_chunk, transformer_options=None)
+    return _streaming_audio_attention(q, k, v, audio_ranges, heads, head_dim, key_chunk=key_chunk, transformer_options=None, max_query_chunk=max_query_chunk)
 
 
 def _release_exact_qkv_inputs(values):
@@ -334,9 +403,26 @@ def _exact_audio_skip_ranges(audio_outputs, tokens):
 
 class ExactVideoBatch:
     """Serve small projected ranges from a bounded batch of video attention rows."""
+    min_batch_tokens = 131072
+
+    def readout_group_limit(self, tokens):
+        # Bound a launch by the measured 28-head, 140985-key workload.
+        # The first video queries can occur before the first full batch.
+        if tokens < self.min_batch_tokens:
+            return 0
+        return min(5, 5 * 28 * 140985 // (self.largest_head_shard * tokens))
+
+    @classmethod
+    def for_primary(cls, largest_head_shard, options, device):
+        batch = cls(largest_head_shard, options)
+        if getattr(batch, 'weighted', False):
+            from .runtime_memory import route_reserver
+            batch.reserve_route = route_reserver(device, options)
+        return batch
+
     def __init__(self, largest_head_shard, options=None):
         self.largest_head_shard = largest_head_shard
-        self.dense_readout = (weight_profile_from_options(options) == FP8_E4M3_PROFILE
+        self.dense_readout = (weight_profile_from_options(options) in WINDOWED_VIDEO_PROFILES
                               and not options.get('v100_h3_image_no_audio')
                               and not options.get('v100_h3_token_refiner_attention'))
         self.rows = None
@@ -357,13 +443,12 @@ class ExactVideoBatch:
                     self.rows = None
                 return result
             self.rows = None
-        if tokens < 131072 or count != 2048 or self.groups == 0:
+        if tokens < self.min_batch_tokens or count != 2048 or self.groups == 0:
             return None
         q = qkv[0]
         if self.groups is None:
-            # Bound a launch by the measured 28-head, 140985-key workload.
             heads = q.shape[1]
-            self.groups = min(5, 5 * 28 * 140985 // (self.largest_head_shard * tokens))
+            self.groups = self.readout_group_limit(tokens)
             bytes_per_group = count * heads * (2 * q.shape[-1] + 4)
             headroom = max(0, torch.cuda.mem_get_info(q.device)[0] - 512 * 1024**2)
             self.groups = min(self.groups, headroom // bytes_per_group)
@@ -376,11 +461,18 @@ class ExactVideoBatch:
                 end = start + (a - start) // count * count
         if end <= stop:
             return None
-        try:
-            output, _ = ops.sol_dense_rect(*qkv, start, end-start, tokens, scale)
-        except torch.cuda.OutOfMemoryError:
-            self.groups = 0
-            return None
+        while True:
+            try:
+                output, _ = ops.sol_dense_rect(*qkv, start, end-start, tokens, scale)
+                break
+            except torch.cuda.OutOfMemoryError:
+                # Keep the same head shard and respect any audio boundary.
+                smaller = (end - start - 1) // count
+                if smaller < 2:
+                    self.groups = 0
+                    return None
+                self.groups = smaller
+                end = start + smaller * count
         if output.dtype != torch.float16:
             self.groups = 0
             return None
@@ -399,17 +491,26 @@ def _local_range(ops, qkv, out_weight, start, stop, tokens, scale, audio_outputs
     if not skipped:
         video_only = not any(a < stop and b > start for a, b, _ in audio_outputs or ())
         prepared_video = video_only and isinstance(out_weight, fp8_output.Prepared)
+        # Keep the original half values on the wire only for unprojected
+        # peer video. Mixed audio and the projected sums still require FP32.
+        from . import dual_staging
+        peer_video = (video_only and dual_staging.HALF_WIRE and
+                      isinstance(out_weight, fp8_output.HeadRows) and out_weight.readout is None)
         if video_batch is not None and video_only:
             dense_readout = video_batch.dense_readout and type(out_weight) is torch.Tensor and out_weight.dtype == torch.float32
-            if prepared_video or dense_readout:
+            if prepared_video or dense_readout or isinstance(out_weight, fp8_output.HeadRows):
                 flat = video_batch.take(ops, qkv, start, stop, tokens, scale, audio_outputs)
                 if flat is not None:
+                    if peer_video and flat.dtype == torch.float16:
+                        return flat
                     rows = flat if prepared_video else flat.float()
                     return fp8_output.project(rows, out_weight, int(start), (), half_source=True)
         out, lse = ops.sol_dense_rect(q, k, v, int(start), int(stop - start), int(tokens), float(scale))
         del lse
         half_source = out.dtype == torch.float16
         flat = out.permute(0, 2, 1, 3).reshape(stop - start, -1)
+        if half_source and peer_video:
+            return flat
         if half_source and prepared_video:
             return fp8_output.project(flat, out_weight, int(start), (), half_source=True)
         flat = flat.float()
@@ -487,6 +588,8 @@ class DualExactAttentionState:
         self._sol_head_scopes.clear();self.last_head_splits.clear()
         self.checkpoint_shapes.clear();self.checkpoint_failed_shapes.clear()
         if self.adaptive_budget_controller is not None:self.adaptive_budget_controller.reset()
+        self._transient_local.residual_slot = None
+        self._transient_local.pending_residual = 0
         self._transient_local.failures = set()
         self._transient_local.resource_reprobes = {}
         self._transient_local.admission_warnings = set()
@@ -521,13 +624,17 @@ class DualExactAttentionState:
             None if sol_config is None else float(sol_config['tau']),None if sol_config is None else int(sol_config['prefix_stop']),self.active_residual_checkpoint is not None)
         report.update(tokens=int(tokens), split=list(heads), kind=kind,
             block=int(options['v100_h3_block_index']), step=context.get('step_index',getattr(sol_state,'current_step',None)),
-            pipeline=bool(self.range_pipeline_enabled),cost_context=cost_context,
+            # A single host slot forces blocking returns; never train the split on those timings.
+            pipeline=bool(self.range_pipeline_enabled and getattr(self._pool, 'attention_slots', 2) > 1),cost_context=cost_context,
             checkpoint_bytes=0 if self.active_residual_checkpoint is None else self.active_residual_checkpoint.nbytes,
             checkpoint_d2h_ms=0. if self.active_residual_checkpoint is None else self.active_residual_checkpoint.backup_copy_ms)
+        if sol_config is None and devices is not None:
+            from .dual_time_balance import measured_route
+            report['route'] = measured_route(options, devices, heads, tokens)
         self.range_phase_records.append(report)
         if self.timed_balance_enabled:self.time_balance.observe(report)
 
-    def _range_cost_requirements(self,primary,tokens,hidden,options,sol_config):
+    def _range_cost_requirements(self,primary,tokens,hidden,options,sol_config,*,total=56,minimum=19):
         if options.get('v100_h3_block_index')==0:self.time_balance.step+=1
         if not self.timed_balance_enabled or not self.range_pipeline_enabled:return {}
         indices=self._validated_secondaries.get((int(primary),self.secondary_index),())
@@ -539,7 +646,16 @@ class DualExactAttentionState:
         context=self.time_balance.context((int(primary),indices[0]),tokens,hidden,sol_config is not None,
             None if sol_config is None else float(sol_config['tau']),None if sol_config is None else int(sol_config['prefix_stop']),self.active_residual_checkpoint is not None)
         costs=self.time_balance.costs(context,step)
-        return {} if costs is None else dict(attention_cost_ms_per_head=costs[0],attention_cost_ms_fixed=costs[1])
+        from .dual_time_balance import range_requirements
+        exact = sol_config is None and self.active_residual_checkpoint is None
+        incumbent = None
+        if costs and exact:
+            from .dual_time_balance import _prefer
+            incumbent, hold = self.time_balance.timing_guard(context, total, minimum, costs)
+            if hold:
+                return _prefer(incumbent, total)
+        return range_requirements(costs,(int(primary),indices[0]),tokens,total,minimum,
+                                  options if exact else {}, incumbent=incumbent)
 
     @staticmethod
     def _sol_scope_key(primary,tokens,hidden,sol_config):
@@ -571,11 +687,65 @@ class DualExactAttentionState:
         requirements=dict(query_chunk=self.query_chunk,active_phases=('attention',),sol_route=False,
             audio_rows=sum(max(0,int(b)-int(a)) for a,b in audio),audio_key_chunk=int(options.get('v100_h3_qkv_chunk_tokens',1024)),
             host_attention_slots=2,attention_minimum_heads=19,attention_residual_backup_bytes=x.numel()*x.element_size())
-        if self.weight_profile==INT8_CONVROT_PROFILE:
+        if self.weight_profile in (INT8_CONVROT_PROFILE, W6A8_PROFILE):
             requirements['attention_decode_extra_bytes']=dual_attention_decode_extra_bytes(self.weight_profile,heads=56,head_dim=128,hidden=x.shape[1])
-        selected,workspace,requirements=acquire_workspace(self,x.device.index,x.shape[0],x.shape[1],128,options,requirements)
-        if workspace is None:return None
-        try:checkpoint=ResidualCheckpoint(x,gate,segments)
+        # Reuse only storage from a completed block in this sample. Always
+        # overwrite its contents, including when the same LoRA is selected.
+        local = self._transient_local
+        slot = getattr(local, 'residual_slot', None)
+        local.residual_slot = None
+        backup = None
+        if slot is not None and slot[0] == key:
+            _, backup, ready = slot
+            ready.synchronize()
+        del slot
+        size = requirements['attention_residual_backup_bytes']
+        local.pending_residual = size if backup is not None else 0
+        try:
+            host = self._host_snapshot()
+            _, usable, pin_limit = host.limits()
+            if usable < size:
+                raise torch.cuda.OutOfMemoryError('H3 residual exceeds available host memory')
+            # Charge head staging separately. A pageable slot stays pageable
+            # for this sample; avoid a fresh pin allocation when RAM is tight.
+            # A new large pinned allocation can round up to the next power
+            # of two. Only the logical bytes are credited on revalidation.
+            # Keep an allowance for the workspace acquired before Norm1.
+            if backup is None:
+                padding = (1 << (size - 1).bit_length()) - size
+                pin_limit = min(pin_limit, max(0, usable - padding - size) // 5)
+            pageable = ((backup is not None and not backup.is_pinned())
+                        or pin_limit < size + (160 << 20))
+            if pageable and backup is not None and backup.is_pinned():
+                backup = None
+                local.pending_residual = 0
+            while True:
+                if pageable:
+                    requirements['attention_pageable_backup'] = True
+                selected,workspace,planned=acquire_workspace(self,x.device.index,x.shape[0],x.shape[1],128,options,requirements)
+                if workspace is not None:
+                    requirements = planned
+                    break
+                if pageable or self._host_snapshot().limits()[2] >= size + (384 << 20):
+                    return None
+                backup = None
+                local.pending_residual = 0
+                pageable = True
+        finally:
+            local.pending_residual = 0
+        try:
+            retry_pageable = False
+            try:
+                checkpoint=ResidualCheckpoint(x,gate,segments,backup=backup,pinned=not pageable)
+            except Exception as exc:
+                if pageable or backup is not None or _fatal_device_failure(exc) or not _resource_failure(exc):
+                    raise
+                retry_pageable = True
+            if retry_pageable:
+                if system_host_memory().limits()[1] < size + (384 << 20):
+                    raise torch.cuda.OutOfMemoryError('insufficient host memory for pageable residual')
+                requirements['attention_pageable_backup'] = True
+                checkpoint = ResidualCheckpoint(x,gate,segments,pinned=False)
         except Exception as error:
             from .graph_workspace import release_secondary
             release_secondary(self,getattr(workspace,'secondary',None))
@@ -651,16 +821,16 @@ class DualExactAttentionState:
             return False
         retries[key] = (count, None)  # Consume once; keep the sample-wide budget.
         self._transient_failures().discard(key)
-        LOGGER.info('H3 dual attention resource recovery: single-device block '
-                    'completed; fresh dual admission allowed (%d/%d).',
-                    count, RESOURCE_REPROBES_PER_SAMPLE)
         return True
 
     def _host_snapshot(self):
         live = system_host_memory()
         owned = 0 if self._pool is None else self._pool.allocated_bytes
-        if self.active_residual_checkpoint is not None:owned+=self.active_residual_checkpoint.nbytes
-        return HostMemory(live.total_bytes, min(live.total_bytes, live.available_bytes + owned))
+        if self.active_residual_checkpoint is not None:
+            owned += self.active_residual_checkpoint.nbytes
+        else:
+            owned += getattr(self._transient_local, 'pending_residual', 0)
+        return HostMemory(live.total_bytes, min(live.total_bytes, live.available_bytes + owned), live.reserve_bytes)
 
     def _runtime(self, primary, secondary, snapshots, host):
         remaining = dict(snapshots)
@@ -827,6 +997,8 @@ class DualExactAttentionState:
         the secondary's live capacity, the pinned pool, and a hard free floor.
         """
         from .dual_time_balance import preferred_heads
+        if requirements.get('attention_preferred_heads') is not None:
+            return None
         if preferred_heads(total_heads,int(requirements.get('attention_minimum_heads',19)),
                 requirements.get('attention_cost_ms_per_head'),requirements.get('attention_cost_ms_fixed')) is not None:
             return None
@@ -861,9 +1033,7 @@ class DualExactAttentionState:
             WDDM_LEASE_MIN_DRIVER_FREE_MIB * 1024 ** 2,
             int(primary_snapshot['total_bytes']) * 3 // 100,
         )
-        host_reserve = max(2 * 1024 ** 3, int(host.total_bytes * 0.05))
-        host_usable = max(0, int(host.available_bytes) - host_reserve)
-        host_limit = min(int(host.total_bytes * 0.08), int(host_usable * 0.2))
+        _, host_usable, host_limit = host.limits()
         valid = (
             int(primary_snapshot['free_bytes']) >= driver_floor
             and primary_effective >= primary_needed
@@ -980,12 +1150,13 @@ class DualExactAttentionState:
                 backoff.pop(self._cache_recovery_key(recovered, tokens, requirements), None)
         return selected
 
-    def _ensure_pool(self, admission, hidden, head_dim, rope=None, *, sol_route=False, total_heads=56):
-        if _pool_matches_admission(self._pool, admission, hidden, head_dim, self.query_chunk, rope, sol_route=sol_route, total_heads=total_heads):
+    def _ensure_pool(self, admission, hidden, head_dim, rope=None, *, sol_route=False, total_heads=56, query_chunk=None):
+        query_chunk = self.query_chunk if query_chunk is None else query_chunk
+        if _pool_matches_admission(self._pool, admission, hidden, head_dim, query_chunk, rope, sol_route=sol_route, total_heads=total_heads):
             return False
         required = max(_prepared_weight_bytes(int(total_heads) if sol_route else admission.attention.secondary_units, hidden, head_dim), _rope_chunk_bytes(rope, admission.staging.input_chunk_tokens))
         self._pool = None
-        self._pool = _PinnedPool(admission.staging.input_chunk_tokens, self.query_chunk, hidden, required,
+        self._pool = _PinnedPool(admission.staging.input_chunk_tokens, query_chunk, hidden, required,
                                  getattr(admission.staging, 'attention_slots', 1))
         return True
 
@@ -999,7 +1170,44 @@ class DualExactAttentionState:
         finally:
             self._lock.release()
 
-    def _prepare_weights(self, attention, transformer_options, primary, secondary, primary_heads, pool):
+    def _prepare_readout(self, attention, weight, ranges, secondary, pool, options, video_rows):
+        from . import dual_projection
+        heads, width = int(attention.heads), int(attention.head_dim)
+        if isinstance(weight, fp8_output.Readout):
+            left = weight.heads(heads, width, ranges[0][1])
+            return left, fp8_output.HeadRows(secondary, (heads-ranges[0][1])*width)
+        out0 = out_head_columns(weight, *ranges[0], heads, width)
+        source1 = out_head_columns(weight, *ranges[1], heads, width)
+        scale = fp8_output.checkpoint_scale(attention.out_proj, options, video_rows=video_rows)
+        from . import fp8_relay
+        local=fp8_relay.plan(weight,scale,*ranges[1],width,options,video_rows)
+        left = fp8_output.head_scale(scale, *ranges[0], width, owner=weight)
+        right = fp8_output.head_scale(scale, *ranges[1], width)
+        if isinstance(right, fp8_output.W6Readout) and dual_projection.allowed(options, left, right):
+            from . import dual_staging
+            buffers = dual_staging.slots(pool, source1, options)
+            if buffers is not None:
+                out1 = torch.empty_like(source1, device=secondary)
+                dual_staging.stage_direct(source1, out1, buffers)
+                del source1
+                def prepare_secondary(weight, scale):
+                    with torch.cuda.device(weight.device):
+                        return fp8_output.prepare(weight, scale)
+                future = self._executor.submit(_inference_worker, prepare_secondary, out1, right)
+                try:
+                    out0 = fp8_output.prepare(out0, left)
+                finally:
+                    out1 = future.result()
+                return out0, out1
+        if dual_projection.allowed(options, left, right):
+            from . import fp8_peer
+            return fp8_peer.send(source1,pool,left,right,out0,
+                lambda t: self._executor.submit(_inference_worker, dual_projection.receive, secondary, t),local)
+        out1 = _stage_tensor(source1, secondary, pool, options=options)
+        del source1
+        return fp8_output.prepare(out0, left), fp8_output.prepare(out1, right)
+
+    def _prepare_weights(self, attention, transformer_options, primary, secondary, primary_heads, pool, *, video_rows=0, plan=None):
         from .h3_mixed_precision import _projection_weight_context
         import comfy.model_management as model_management
         heads = int(attention.heads)
@@ -1010,21 +1218,14 @@ class DualExactAttentionState:
             if bias is not None:
                 raise RuntimeError('dual H3 attention requires bias-free QKV')
             qkv0 = qkv_head_rows(weight, *ranges[0], heads, head_dim)
-            source1 = qkv_head_rows(weight, *ranges[1], heads, head_dim)
-            qkv1 = _stage_tensor(source1, secondary, pool)
-            del source1
+            qkv1 = _peer_qkv(attention,weight,primary_heads,secondary,pool,transformer_options,plan)
         del prepared, weight, bias
         with _projection_weight_context(attention.out_proj, primary, torch.float32, transformer_options) as prepared:
             weight, bias = prepared
             if bias is not None:
                 raise RuntimeError('dual H3 attention requires bias-free output projection')
-            out0 = out_head_columns(weight, *ranges[0], heads, head_dim)
-            source1 = out_head_columns(weight, *ranges[1], heads, head_dim)
-            out1 = _stage_tensor(source1, secondary, pool)
-            del source1
-            projection_scale = fp8_output.checkpoint_scale(attention.out_proj, transformer_options)
-            out0 = fp8_output.prepare(out0, fp8_output.head_scale(projection_scale, *ranges[0], head_dim))
-            out1 = fp8_output.prepare(out1, fp8_output.head_scale(projection_scale, *ranges[1], head_dim))
+            out0, out1 = self._prepare_readout(attention, weight, ranges, secondary, pool,
+                                               transformer_options, video_rows)
         del prepared, weight, bias
         q_weight0 = model_management.cast_to(attention.q_norm.weight, dtype=torch.float32, device=primary).contiguous()
         k_weight0 = model_management.cast_to(attention.k_norm.weight, dtype=torch.float32, device=primary).contiguous()
@@ -1032,7 +1233,7 @@ class DualExactAttentionState:
         k_weight1 = _stage_tensor(k_weight0, secondary, pool)
         return ((qkv0, qkv1), (out0, out1), ((q_weight0, k_weight0), (q_weight1, k_weight1)))
 
-    def _prepare_sol_qkv_and_output(self, attention, target, rope_freqs, transformer_options, primary, secondary, primary_heads, key_chunk, pool):
+    def _prepare_sol_qkv_and_output(self, attention, target, rope_freqs, transformer_options, primary, secondary, primary_heads, key_chunk, pool, *, video_rows=0, plan=None):
         """Replicate full-width QKV projection and retain one local head shard.
 
         Sol routing is sensitive to the full-width GEMM shape.  Projecting the
@@ -1050,22 +1251,17 @@ class DualExactAttentionState:
             weight, bias = prepared
             if bias is not None:
                 raise RuntimeError('dual H3 attention requires bias-free output projection')
-            out0 = out_head_columns(weight, *ranges[0], heads, head_dim)
-            source1 = out_head_columns(weight, *ranges[1], heads, head_dim)
-            out1 = _stage_tensor(source1, secondary, pool)
-            del source1
-            projection_scale = fp8_output.checkpoint_scale(attention.out_proj, transformer_options)
-            out0 = fp8_output.prepare(out0, fp8_output.head_scale(projection_scale, *ranges[0], head_dim))
-            out1 = fp8_output.prepare(out1, fp8_output.head_scale(projection_scale, *ranges[1], head_dim))
+            out0, out1 = self._prepare_readout(attention, weight, ranges, secondary, pool,
+                                               transformer_options, video_rows)
         del prepared, weight, bias
         q_weight = model_management.cast_to(attention.q_norm.weight, dtype=torch.float32, device=primary).contiguous()
         k_weight = model_management.cast_to(attention.k_norm.weight, dtype=torch.float32, device=primary).contiguous()
         q_weight1 = _stage_tensor(q_weight, secondary, pool)
         k_weight1 = _stage_tensor(k_weight, secondary, pool)
-        rope1 = None if rope_freqs is None else _stage_rope(rope_freqs, secondary, pool)
+        rope1 = None if rope_freqs is None else _stage_rope(rope_freqs, secondary, pool,transformer_options)
         with ExitStack() as weight_owner:
             prepared = None
-            if self.weight_profile == INT8_CONVROT_PROFILE:
+            if self.weight_profile in (INT8_CONVROT_PROFILE, W6A8_PROFILE):
                 prepared = weight_owner.enter_context(_projection_weight_context(attention.qkv_proj, primary, torch.float16, transformer_options))
             tokens = int(target.shape[0])
             secondary_heads = heads - int(primary_heads)
@@ -1077,17 +1273,28 @@ class DualExactAttentionState:
             qkv_weight, bias = prepared
             if bias is not None:
                 raise RuntimeError('dual H3 attention requires bias-free QKV')
-            qkv_weight1 = _stage_tensor(qkv_weight, secondary, pool)
+            qkv_weight1 = _peer_qkv(attention,qkv_weight,0,secondary,pool,transformer_options,plan)
+            from . import qkv_pipeline
+            piped=qkv_pipeline.direct(self,attention,target,(qkv_weight,qkv_weight1),
+                ((q_weight,k_weight),(q_weight1,k_weight1)),(rope_freqs,rope1),primary_heads,
+                key_chunk,pool,transformer_options,plan,(primary_qkv,secondary_qkv))
+            if piped is not None:return (piped,(out0,out1))
             for start in range(0, tokens, key_chunk):
                 stop = min(tokens, start + key_chunk)
                 count = stop - start
-                scaled = target[start:stop].mul(1.0 / 16.0).half()
+                scaled = target[start:stop] if target.dtype == torch.float16 else target[start:stop].mul(1.0 / 16.0).half()
                 input1 = secondary_input[:count]
                 _copy_via_host(scaled, input1, pool.input[:count])
-                future1 = self._executor.submit(_inference_worker, _local_qkv_chunk, attention, input1, qkv_weight1, q_weight1, k_weight1, None if rope1 is None else rope1[:, start:stop], heads, already_scaled=True)
+                future1 = self._executor.submit(
+                    _inference_worker, _local_qkv_chunk, attention, input1, qkv_weight1, q_weight1, k_weight1,
+                    None if rope1 is None else rope1[:, start:stop], heads, already_scaled=True,
+                    destinations=secondary_qkv, start=start, first_head=primary_heads)
                 chunk0 = chunk1 = None
                 try:
-                    chunk0 = _local_qkv_chunk(attention, scaled, qkv_weight, q_weight, k_weight, None if rope_freqs is None else rope_freqs[:, start:stop], heads, already_scaled=True)
+                    chunk0 = _local_qkv_chunk(
+                        attention, scaled, qkv_weight, q_weight, k_weight,
+                        None if rope_freqs is None else rope_freqs[:, start:stop], heads,
+                        already_scaled=True, destinations=primary_qkv, start=start)
                     chunk1 = future1.result()
                 except BaseException:
                     try:
@@ -1095,15 +1302,25 @@ class DualExactAttentionState:
                     except Exception:
                         pass
                     raise
-                for index, tensor in enumerate(chunk0):
+                for index, tensor in enumerate(chunk0 or ()):
                     primary_qkv[index][:, :, start:stop].copy_(tensor[:, :primary_heads])
-                for index, tensor in enumerate(chunk1):
+                for index, tensor in enumerate(chunk1 or ()):
                     secondary_qkv[index][:, :, start:stop].copy_(tensor[:, primary_heads:])
                 del chunk0, chunk1, input1, scaled, future1
         return ((primary_qkv, secondary_qkv), (out0, out1))
 
-    def run(self, attention, target, rope_freqs, transformer_options, fallback, *, sol_config=None):
+    def run(self, attention, target, rope_freqs, transformer_options, fallback, *, sol_config=None, input_plan=None):
         dual_mode = 'sol_sparse' if isinstance(sol_config, dict) else 'exact'
+        if self.active_residual_checkpoint is not None:
+            original_fallback = fallback
+            qkv_bytes = 3 * len(target) * int(attention.heads) * int(attention.head_dim) * 2
+            def fallback(x, *args, **kwargs):
+                # Never attempt a known-impossible full Q/K/V allocation in
+                # the live allocation graph. The caller restores the root.
+                free, total = torch.cuda.mem_get_info(x.device)
+                if free < qkv_bytes + max(256 << 20, int(total*.06)):
+                    raise torch.cuda.OutOfMemoryError('H3 dual checkpoint: unsafe single-device QKV fallback')
+                return original_fallback(x, *args, **kwargs)
         primary_index = int(target.device.index)
         signature = (primary_index, int(target.shape[0]), int(target.shape[1]))
         from .h3_mixed_precision import AUDIO_RANGES_OPTION_KEY
@@ -1111,14 +1328,19 @@ class DualExactAttentionState:
         audio_rows = sum((max(0, int(stop) - int(start)) for start, stop in audio_ranges))
         key_chunk = max(1, int(transformer_options.get('v100_h3_qkv_chunk_tokens', 1024)))
         requirements = dict(query_chunk=self.query_chunk, active_phases=('attention',), sol_route=dual_mode == 'sol_sparse', audio_rows=audio_rows, audio_key_chunk=key_chunk, host_attention_slots=2 if self.range_pipeline_enabled else 1, attention_minimum_heads=8 if dual_mode == 'sol_sparse' else 19)
-        requirements.update(self._range_cost_requirements(primary_index,int(target.shape[0]),int(target.shape[1]),transformer_options,sol_config))
+        requirements.update(self._range_cost_requirements(
+            primary_index,int(target.shape[0]),int(target.shape[1]),transformer_options,sol_config,
+            total=int(attention.heads),minimum=requirements['attention_minimum_heads']))
         scope_key=self._sol_scope_key(primary_index,target.shape[0],target.shape[1],sol_config)
         if scope_key in self._sol_head_scopes:requirements['attention_primary_heads']=self._sol_head_scopes[scope_key]
-        if self.active_residual_checkpoint is not None:requirements['attention_residual_backup_bytes']=self.active_residual_checkpoint.nbytes
+        if self.active_residual_checkpoint is not None:
+            requirements['attention_residual_backup_bytes'] = self.active_residual_checkpoint.nbytes
+            if not self.active_residual_checkpoint.pinned:
+                requirements['attention_pageable_backup'] = True
         hidden = int(target.shape[1])
         head_dim = int(attention.head_dim)
         if not self._lock.acquire(blocking=False):
-            return fallback(target, rope_freqs=rope_freqs, transformer_options=transformer_options)
+            return fallback(dual_io.original(input_plan, target), rope_freqs=rope_freqs, transformer_options=transformer_options)
         runtime = admission = None
         selected = None
         rejection_reason = None
@@ -1127,7 +1349,10 @@ class DualExactAttentionState:
         acquired_qkv = None
         try:
             graph_context = active_primary_graph(target.device)
-            if self.weight_profile == INT8_CONVROT_PROFILE:
+            if graph_context is None:
+                from . import fp8_shards
+                fp8_shards.guard()
+            if self.weight_profile in (INT8_CONVROT_PROFILE, W6A8_PROFILE):
                 requirements['attention_decode_extra_bytes'] = dual_attention_decode_extra_bytes(self.weight_profile, heads=int(attention.heads), head_dim=int(attention.head_dim), hidden=int(target.shape[1]))
             checkpoint=self.active_residual_checkpoint
             preacquired=None if checkpoint is None else checkpoint.take_workspace()
@@ -1156,7 +1381,7 @@ class DualExactAttentionState:
             if runtime is None:
                 self._lock.release()
         if runtime is None:
-            return fallback(target, rope_freqs=rope_freqs, transformer_options=transformer_options)
+            return fallback(dual_io.original(input_plan, target), rope_freqs=rope_freqs, transformer_options=transformer_options)
         secondary_index = runtime.secondary_index
         failure_key = self._failure_key(primary_index, secondary_index, target.shape[0], target.shape[1], dual_mode == 'sol_sparse')
         transaction = OperationTransaction(f'dual-{dual_mode}-attention')
@@ -1179,12 +1404,39 @@ class DualExactAttentionState:
         values['primary_qkv'] = acquired_qkv
         acquired_qkv = None
         try:
-            for _attempt in range(2):
-                if not admission.enabled or _pool_matches_admission(self._pool, admission, hidden, head_dim, self.query_chunk, rope_freqs, sol_route=dual_mode == 'sol_sparse', total_heads=int(attention.heads)):
+            if preacquired is not None:
+                # Norm1 has run since the workspace was acquired. Its scratch
+                # can grow the allocation graph enough to consume the reserve.
+                from .runtime_memory import request_cuda_headroom
+                held = sum(t.numel() * t.element_size() for t in values['primary_qkv'])
+                budget = admission.attention
+                remaining = budget.primary_required_bytes + budget.primary_reserve_bytes - held
+                if torch.cuda.mem_get_info(primary)[0] < remaining:
+                    request_cuda_headroom(primary, transformer_options,
+                        reason='residual-post-norm1', required_free_bytes=remaining,
+                        minimum_reclaimable_mib=0, allow_vbar_release=True)
+                admission = runtime.prepare(len(target), **requirements)
+            for _attempt in range(4):
+                if not admission.enabled and graph_context is not None:
+                    from .graph_capacity import smaller_windows
+                    admission, requirements = smaller_windows(runtime, len(target), requirements, admission)
+                query_chunk = requirements['query_chunk']
+                if (not admission.enabled and admission.reason == 'insufficient-host-staging'
+                        and preacquired is not None and checkpoint.pinned and not checkpoint.cursor):
+                    # A late fall in commit headroom can invalidate the plan
+                    # after Norm1. Do not double-credit the old buffer during
+                    # migration, even when the host allocator caches it.
+                    live = system_host_memory()
+                    if live.limits()[1] < checkpoint.nbytes + (384 << 20):
+                        break
+                    checkpoint.demote()
+                    requirements['attention_pageable_backup'] = True
+                    admission = runtime.prepare(len(target), **requirements)
+                if not admission.enabled or _pool_matches_admission(self._pool, admission, hidden, head_dim, query_chunk, rope_freqs, sol_route=dual_mode == 'sol_sparse', total_heads=int(attention.heads)):
                     break
-                self._ensure_pool(admission, hidden, head_dim, rope_freqs, sol_route=dual_mode == 'sol_sparse', total_heads=int(attention.heads))
+                self._ensure_pool(admission, hidden, head_dim, rope_freqs, sol_route=dual_mode == 'sol_sparse', total_heads=int(attention.heads), query_chunk=query_chunk)
                 admission = runtime.prepare(int(target.shape[0]), **requirements)
-            if not admission.enabled or not _pool_matches_admission(self._pool, admission, hidden, head_dim, self.query_chunk, rope_freqs, sol_route=dual_mode == 'sol_sparse', total_heads=int(attention.heads)):
+            if not admission.enabled or not _pool_matches_admission(self._pool, admission, hidden, head_dim, query_chunk, rope_freqs, sol_route=dual_mode == 'sol_sparse', total_heads=int(attention.heads)):
                 raise _DualAdmissionFallback
             primary_heads = int(admission.attention.primary_units)
             secondary_heads = int(admission.attention.secondary_units)
@@ -1192,7 +1444,10 @@ class DualExactAttentionState:
             if scope_key is not None:self._sol_head_scopes.setdefault(scope_key,primary_heads)
             pool = self._pool
             cuda_started = True
-            values['returned'] = torch.empty((self.query_chunk, int(target.shape[1])), dtype=torch.float32, device=primary)
+            values['returned'] = torch.empty((query_chunk, int(target.shape[1])), dtype=torch.float32, device=primary)
+            # Admission has finished. Never pack a live root residual.
+            if input_plan is not None:
+                values['packed'] = input_plan.prepare(target, values['returned'], transaction)
             if graph_context is not None:
                 from .graph_attention import run as run_graph_owned
                 graph_owned = True
@@ -1200,23 +1455,30 @@ class DualExactAttentionState:
                     self, attention, target, rope_freqs, transformer_options,
                     primary, secondary, primary_heads, secondary_heads,
                     key_chunk, pool, audio_ranges, values, transaction,
-                    sol_config=sol_config,
+                    sol_config=sol_config, plan=admission.attention, query_chunk=query_chunk,
+                    audio_query_chunk=requirements.get('audio_query_chunk',512),
                 )
                 transaction.commit()
                 self.last_head_splits[(primary_index,tuple(target.shape))]=(primary_heads,secondary_heads)
                 return target
+            packed = values.get('packed')
+            qkv_source = target if packed is None else packed
             if dual_mode == 'sol_sparse':
-                values['qkv'], values['out_weights'] = self._prepare_sol_qkv_and_output(attention, target, rope_freqs, transformer_options, primary, secondary, primary_heads, key_chunk, pool)
+                values['qkv'], values['out_weights'] = self._prepare_sol_qkv_and_output(attention, qkv_source, rope_freqs, transformer_options, primary, secondary, primary_heads, key_chunk, pool, video_rows=tokens-audio_rows, plan=admission.attention)
             else:
-                values['weights'], values['out_weights'], values['norms'] = self._prepare_weights(attention, transformer_options, primary, secondary, primary_heads, pool)
-                values['x1'] = _stage_scaled_input(target, secondary, pool)
+                values['weights'], values['out_weights'], values['norms'] = self._prepare_weights(attention, transformer_options, primary, secondary, primary_heads, pool, video_rows=tokens-audio_rows, plan=admission.attention)
+                from . import qkv_pipeline
                 if rope_freqs is not None:
-                    values['rope1'] = _stage_rope(rope_freqs, secondary, pool)
-                qkv_futures = (self._executor.submit(_inference_worker, _local_qkv, attention, target, values['weights'][0], *values['norms'][0], rope_freqs, primary_heads, key_chunk, already_scaled=False), self._executor.submit(_inference_worker, _local_qkv, attention, values['x1'], values['weights'][1], *values['norms'][1], values['rope1'], secondary_heads, key_chunk, already_scaled=True))
-                values['pending'] = list(qkv_futures)
-                values['qkv'] = tuple(future.result() for future in qkv_futures)
-                values['pending'].clear()
-                qkv_futures = None
+                    values['rope1'] = _stage_rope(rope_freqs, secondary, pool,transformer_options)
+                values['qkv']=qkv_pipeline.direct(self,attention,packed,values['weights'],values['norms'],
+                    (rope_freqs,values['rope1']),primary_heads,key_chunk,pool,transformer_options,admission.attention)
+                if values['qkv'] is None:
+                    values['x1'] = _stage_scaled_input(qkv_source, secondary, pool, transformer_options)
+                    qkv_futures = (self._executor.submit(_inference_worker, _local_qkv, attention, qkv_source, values['weights'][0], *values['norms'][0], rope_freqs, primary_heads, key_chunk, already_scaled=packed is not None), self._executor.submit(_inference_worker, _local_qkv, attention, values['x1'], values['weights'][1], *values['norms'][1], values['rope1'], secondary_heads, key_chunk, already_scaled=True))
+                    values['pending'] = list(qkv_futures)
+                    values['qkv'] = tuple(future.result() for future in qkv_futures)
+                    values['pending'].clear()
+                    qkv_futures = None
                 _release_exact_qkv_inputs(values)
             audio_futures = (self._executor.submit(_inference_worker, _local_audio, values['qkv'][0], audio_ranges, primary_heads, int(attention.head_dim), key_chunk), self._executor.submit(_inference_worker, _local_audio, values['qkv'][1], audio_ranges, secondary_heads, int(attention.head_dim), key_chunk))
             values['pending'] = list(audio_futures)
@@ -1244,10 +1506,12 @@ class DualExactAttentionState:
                     start,part=_local_sol_next(values['sol_iterators'][1],values['out_weights'][1],values['audio'][1])
                     if timing is not None:end.record()
                     count=int(part.shape[0])
-                    copy_ms=stage_secondary(part,pool,slot,secondary,profile=timing is not None)
+                    copy_ms=stage_secondary(part,pool,slot,secondary,profile=timing is not None,
+                                            layout=fp8_output.joint(values['out_weights'][1]))
                     if timing is not None:secondary_metrics.update(compute_ms=float(begin.elapsed_time(end)),transfer_ms=copy_ms)
                     return start,count
                 report=run_ranges(tokens=tokens,primary=primary,pool=pool,returned=values['returned'],target=target,
+                    layout=fp8_output.joint(values['out_weights'][0],values['audio'][0]),
                     transaction=transaction,next_primary=lambda:_local_sol_next(values['sol_iterators'][0],values['out_weights'][0],values['audio'][0]),
                     next_secondary=next_secondary,submit=lambda function,*args:self._executor.submit(_inference_worker,function,*args),
                     pipeline=self.range_pipeline_enabled,timing=timing,secondary_timing=lambda:secondary_metrics,residual_sink=self.active_residual_checkpoint)
@@ -1259,7 +1523,7 @@ class DualExactAttentionState:
                 timing=self.range_timing(primary,transformer_options)
                 secondary_metrics={};primary_cursor=[0];secondary_cursor=[0]
                 largest_shard = max(primary_heads, secondary_heads)
-                primary_batch = ExactVideoBatch(largest_shard, transformer_options)
+                primary_batch = ExactVideoBatch.for_primary(largest_shard, transformer_options, primary)
                 secondary_batch = ExactVideoBatch(largest_shard, transformer_options)
                 def next_primary():
                     start=primary_cursor[0];stop=min(tokens,start+self.query_chunk);primary_cursor[0]=stop
@@ -1271,10 +1535,12 @@ class DualExactAttentionState:
                         begin=torch.cuda.Event(enable_timing=True);end=torch.cuda.Event(enable_timing=True);begin.record()
                     part=_local_range(ops,values['qkv'][1],values['out_weights'][1],start,stop,tokens,scale,values['audio'][1],audio_skip_ranges=audio_skip_ranges,video_batch=secondary_batch)
                     if timing is not None:end.record()
-                    copy_ms=stage_secondary(part,pool,slot,secondary,profile=timing is not None)
+                    copy_ms=stage_secondary(part,pool,slot,secondary,profile=timing is not None,
+                                            layout=fp8_output.joint(values['out_weights'][1]))
                     if timing is not None:secondary_metrics.update(compute_ms=float(begin.elapsed_time(end)),transfer_ms=copy_ms)
-                    return start,stop-start
+                    return (start,stop-start,True) if part.dtype == torch.float16 else (start,stop-start)
                 report=run_ranges(tokens=tokens,primary=primary,pool=pool,returned=values['returned'],target=target,
+                    layout=fp8_output.joint(values['out_weights'][0],values['audio'][0]),
                     transaction=transaction,next_primary=next_primary,next_secondary=next_secondary,
                     submit=lambda function,*args:self._executor.submit(_inference_worker,function,*args),pipeline=self.range_pipeline_enabled,
                     timing=timing,secondary_timing=lambda:secondary_metrics,residual_sink=self.active_residual_checkpoint,
@@ -1288,12 +1554,17 @@ class DualExactAttentionState:
                     primary_index, tokens, hidden, requirements,
                 )
             except Exception:
-                LOGGER.debug('H3 WDDM balanced lease update failed.', exc_info=True)
+                pass
             return target
         except _DualAdmissionFallback:
             admission_rejected = True
-            self._warn_admission_fallback(int(target.shape[0]), dual_mode,
-                admission.reason if not admission.enabled else 'host-pool-unavailable')
+            retry_checkpoint = (getattr(self._transient_local, 'can_retry_checkpoint', False)
+                and dual_mode == 'exact' and graph_context is not None
+                and not admission.enabled and admission.reason == 'graph-workspace-unavailable'
+                and self.active_residual_checkpoint is None)
+            if not retry_checkpoint:
+                self._warn_admission_fallback(int(target.shape[0]), dual_mode,
+                    admission.reason if not admission.enabled else 'host-pool-unavailable')
             self._drop_balanced_lease(
                 primary_index, int(target.shape[0]), hidden, requirements
             )
@@ -1348,7 +1619,7 @@ class DualExactAttentionState:
                         release_secondary(self, workspace)
                     except Exception as error:
                         record_cleanup_failure(error)
-                        LOGGER.warning('H3 secondary QKV cleanup failed.', exc_info=True)
+                        LOGGER.warning('H3 secondary QKV cleanup failed (%s).', type(error).__name__)
                 for key in tuple(values):
                     values[key] = None
                 if cuda_started:
@@ -1366,7 +1637,11 @@ class DualExactAttentionState:
             if cleanup_failure is not None and not propagating_error:
                 raise cleanup_failure from None
         if admission_rejected:
-            return fallback(target, rope_freqs=rope_freqs, transformer_options=transformer_options)
+            if retry_checkpoint:
+                raise _RetryWithResidualCheckpoint()
+            return fallback(dual_io.original(input_plan, target), rope_freqs=rope_freqs, transformer_options=transformer_options)
+        from . import fp8_shards
+        fp8_shards.release()
         for device in (primary, secondary):
             try:
                 if graph_owned and device == secondary:
@@ -1381,15 +1656,44 @@ class DualExactAttentionState:
 
 def make_retrying_block_core(single_attention):
     """Recreate disposable norm1 input before a transactional fallback."""
+    from . import fp8_residual
+
+    def prepare(block, x, shift, scale, segments, options):
+        from comfy.ldm.minimax.model import _mod_scale_shift
+        h = block.norm1(x)
+        state = options.get(OPTION_KEY) if isinstance(options, dict) else None
+        plan = dual_io.plan(block, state, x, h, shift, scale, segments, options)
+        if plan is None:
+            h = _mod_scale_shift(h, shift, scale, segments)
+        return h, plan
 
     def ordinary(self, x, t_emb, mod_segments, rope_freqs, transformer_options={},prepared_shifts=None,prepared_norm1=None):
+        # Only the full-width fallback calls the single QKV allocator. Keep
+        # its temporary-value receipt scoped through this block's MLP, never
+        # across a checkpoint retry, another layer, or the worker thread.
+        if (x.is_cuda and x.ndim == 2 and len(x) >= 65536
+                and weight_profile_from_options(transformer_options) == FP8_E4M3_PROFILE
+                and fp8_output.UPCOMING_PAIR.get() is None):
+            receipt = {'ordinary_dual': True}
+            token = fp8_output.UPCOMING_PAIR.set((transformer_options, x.device, self.mlp, receipt))
+            try:
+                return run_ordinary(self, x, t_emb, mod_segments, rope_freqs, transformer_options,
+                                    prepared_shifts, prepared_norm1)
+            finally:
+                fp8_output.UPCOMING_PAIR.reset(token)
+        return run_ordinary(self, x, t_emb, mod_segments, rope_freqs, transformer_options,
+                            prepared_shifts, prepared_norm1)
+
+    def run_ordinary(self, x, t_emb, mod_segments, rope_freqs, transformer_options,
+                     prepared_shifts, prepared_norm1):
         from comfy.ldm.minimax.model import _mod_gate, _mod_scale_shift
         shifts = self.adaln_proj(t_emb) if prepared_shifts is None else prepared_shifts
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = shifts
-        h = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments) if prepared_norm1 is None else prepared_norm1.pop()
+        h, plan = prepare(self, x, shift_msa, scale_msa, mod_segments, transformer_options) if prepared_norm1 is None else prepared_norm1.pop()
         retry_info = None
         try:
-            attention_out = self.attn(h, rope_freqs=rope_freqs, transformer_options=transformer_options)
+            attention_out = self.attn(h, rope_freqs=rope_freqs, transformer_options=transformer_options,
+                                      **({'_input_plan': plan} if plan is not None else {}))
         except DualAttentionRetry as retry:
             retry_info = (retry.fallback, retry.devices, retry.on_recovery)
             retry.__traceback__ = None
@@ -1406,8 +1710,7 @@ def make_retrying_block_core(single_attention):
             attention_out = fallback(h, rope_freqs=rope_freqs, transformer_options=transformer_options)
         x = _mod_gate(x, gate_msa, attention_out, mod_segments)
         del h, attention_out
-        h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
-        result = _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
+        result = fp8_residual.finish(self, x, shift_mlp, scale_mlp, gate_mlp, mod_segments, transformer_options)
         if retry_info is not None and on_recovery is not None:
             on_recovery()
         return result
@@ -1415,6 +1718,16 @@ def make_retrying_block_core(single_attention):
         state=transformer_options.get(OPTION_KEY) if isinstance(transformer_options,dict) else None
         from .dual_residual_checkpoint import eligible_root
         checkpoint_candidate=isinstance(state,DualExactAttentionState) and state.residual_checkpoint_enabled and state._root_residual_owned and eligible_root(x)
+        if checkpoint_candidate and state.weight_profile in WINDOWED_VIDEO_PROFILES:
+            # A full FP32 norm1 and balanced local FP16 QKV each cost one
+            # residual. Above 60% physical capacity for these three buffers,
+            # reserve QKV before norm1 grows the block allocation graph.
+            shape_key = (int(x.device.index), tuple(x.shape))
+            if shape_key not in state.checkpoint_shapes:
+                free, total = torch.cuda.mem_get_info(x.device)
+                size = x.numel() * x.element_size()
+                if 5 * size > total and free < 2 * size + total // 10:
+                    state.checkpoint_shapes.add(shape_key)
         forced_checkpoint=isinstance(state,DualExactAttentionState) and state.should_checkpoint_root(x)
         if not checkpoint_candidate and not forced_checkpoint:
             return ordinary(self,x,t_emb,mod_segments,rope_freqs,transformer_options)
@@ -1423,16 +1736,32 @@ def make_retrying_block_core(single_attention):
         shift_msa,scale_msa,gate_msa,shift_mlp,scale_mlp,gate_mlp=shifts
         if not forced_checkpoint:
             norm_failure=None
-            try:h=_mod_scale_shift(self.norm1(x),shift_msa,scale_msa,mod_segments)
+            try:h=prepare(self,x,shift_msa,scale_msa,mod_segments,transformer_options)
             except Exception as error:
                 if _fatal_device_failure(error) or not _resource_failure(error):raise
                 norm_failure=str(error);error.__traceback__=None
             if norm_failure is None:
                 norm_owner=[h];del h
-                return ordinary(self,x,t_emb,mod_segments,rope_freqs,transformer_options,prepared_shifts=shifts,prepared_norm1=norm_owner)
+                local = state._transient_local
+                previous = getattr(local, 'can_retry_checkpoint', False)
+                local.can_retry_checkpoint = (state.weight_profile in WINDOWED_VIDEO_PROFILES
+                    and (int(x.device.index), tuple(x.shape)) not in state.checkpoint_failed_shapes)
+                try:
+                    return ordinary(self,x,t_emb,mod_segments,rope_freqs,transformer_options,prepared_shifts=shifts,prepared_norm1=norm_owner)
+                except _RetryWithResidualCheckpoint as error:
+                    error.__traceback__ = None
+                    norm_failure = 'dual QKV workspace unavailable after norm1'
+                finally:
+                    local.can_retry_checkpoint = previous
             state.checkpoint_shapes.add((int(x.device.index),tuple(x.shape)))
         checkpoint=state.try_residual_checkpoint(x,gate_msa,mod_segments,transformer_options)
         if checkpoint is None:
+            if forced_checkpoint and state.weight_profile in WINDOWED_VIDEO_PROFILES:
+                # A failed backup must not blindly allocate another FP32 root
+                # and unbounded QKV while the allocation graph is live.
+                free, total = torch.cuda.mem_get_info(x.device)
+                if 5*x.nbytes > total and free < x.nbytes + max(256 << 20, int(total*.06)):
+                    raise torch.cuda.OutOfMemoryError('H3 residual workspace unavailable, unsafe full norm1 retry')
             if not forced_checkpoint:raise torch.cuda.OutOfMemoryError('H3 norm1 checkpoint admission declined: '+norm_failure)
             return ordinary(self,x,t_emb,mod_segments,rope_freqs,transformer_options,prepared_shifts=shifts)
         state.active_residual_checkpoint=checkpoint
@@ -1462,9 +1791,12 @@ def make_retrying_block_core(single_attention):
                     attention_out=retry_info[0](x,rope_freqs=rope_freqs,transformer_options=transformer_options)
                 if not checkpoint.complete:checkpoint.finish_full(attention_out)
                 del attention_out
-                h=_mod_scale_shift(self.norm2(x),shift_mlp,scale_mlp,mod_segments)
-                result=_mod_gate(x,gate_mlp,self.mlp(h),mod_segments)
+                result = fp8_residual.finish(self, x, shift_mlp, scale_mlp, gate_mlp, mod_segments, transformer_options)
                 if retry_info is not None and retry_info[2] is not None:retry_info[2]()
+                if checkpoint.complete:
+                    ready = torch.cuda.Event()
+                    ready.record(torch.cuda.current_stream(x.device))
+                    state._transient_local.residual_slot = ((int(x.device.index),tuple(x.shape)),checkpoint.backup,ready)
                 return result
         except Exception as error:
             if not _fatal_device_failure(error):checkpoint.restore()
@@ -1479,13 +1811,13 @@ def make_retrying_block_core(single_attention):
 
 def make_dual_attention_forward(single_attention, state):
 
-    def forward(self, x, rope_freqs=None, transformer_options={}):
+    def forward(self, x, rope_freqs=None, transformer_options={}, _input_plan=None):
         sol_state = None
         if not isinstance(transformer_options, dict):
-            return single_attention(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+            return single_attention(dual_io.original(_input_plan, x), rope_freqs=rope_freqs, transformer_options=transformer_options)
         bypass_reason = state._base_bypass_reason(x, transformer_options)
         if bypass_reason is not None:
-            return single_attention(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+            return single_attention(dual_io.original(_input_plan, x), rope_freqs=rope_freqs, transformer_options=transformer_options)
         from .sol_attention import MODE_SOL
         dual_mode = 'exact'
         sol_config = None
@@ -1495,19 +1827,24 @@ def make_dual_attention_forward(single_attention, state):
             sol_state = transformer_options.get(SOL_STATE_KEY)
             owner, reason = dual_high_level_route(sol_state, transformer_options, int(x.shape[0]))
             if owner not in (DUAL_ROUTE_EXACT, DUAL_ROUTE_SOL_SPARSE):
-                return single_attention(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+                return single_attention(dual_io.original(_input_plan, x), rope_freqs=rope_freqs, transformer_options=transformer_options)
             if owner == DUAL_ROUTE_SOL_SPARSE:
                 dual_mode = 'sol_sparse'
                 block_index = int(transformer_options.get('v100_h3_block_index', 0))
                 effective_tau = max(0.0, min(4.0, float(sol_state.tau) + _layer_tau_delta(transformer_options, block_index, int(x.shape[0]))))
                 dual_audio_ranges = tuple(transformer_options.get(AUDIO_RANGES_KEY, ()))
                 sol_config = {'tau': effective_tau, 'prefix_stop': int(transformer_options.get('v100_sol_attention_prefix_stop', 0)), 'memory_limit_mib': int(sol_state.memory_limit_mib), 'stream_chunk_tokens': int(state.query_chunk), 'audio_ranges': dual_audio_ranges, 'audio_overwrite_active': bool(dual_audio_ranges)}
-                from .fused_sol_speed import _adaptive_budget_policy
+                from .fused_sol_speed import _adaptive_budget_policy, has_future_sol_step
                 policy=_adaptive_budget_policy(transformer_options,int(x.shape[0]))
                 sol_config['adaptive_enabled']=bool(policy is not None and policy.get('dual_head_local',False))
+                if sol_config['adaptive_enabled']:
+                    sol_config['adaptive_future']=has_future_sol_step(sol_state, transformer_options)
                 sol_config['route_context']={'step_index':int(sol_state.current_step),'block_index':block_index}
-        result = state.run(self, x, rope_freqs, transformer_options, single_attention, sol_config=sol_config)
+        result = state.run(self, x, rope_freqs, transformer_options, single_attention, sol_config=sol_config,
+                           **({'input_plan': _input_plan} if _input_plan is not None else {}))
         return result
+    forward._dual_io_state = state
+    forward._dual_io_code = forward.__code__
     setattr(forward, PATCH_MARKER, True)
     return forward
 
@@ -1521,6 +1858,7 @@ def dual_exact_attention_outer_sample_wrapper(executor, *args, **kwargs):
         return executor(*args, **kwargs)
     finally:
         if state.adaptive_budget_controller is not None:state.adaptive_budget_controller.release_history()
+        state._transient_local.residual_slot = None
         state.release_host_pool()
 
 class _DualAttentionInstaller:
@@ -1545,8 +1883,8 @@ class _DualAttentionInstaller:
         adaptive_policy=options.get(ADAPTIVE_BUDGET_POLICY_KEY)
         adaptive_local=bool(options.get(SELECTED_BACKEND_KEY)==MODE_SOL and isinstance(adaptive_policy,dict) and adaptive_policy.get('enabled') and adaptive_policy.get('owner')=='main' and adaptive_policy.get('dual_head_local',False))
         if not adaptive_local:options.pop(ADAPTIVE_BUDGET_POLICY_KEY,None)
-        if options.get(WEIGHT_PROFILE_OPTION_KEY) not in (FP8_E4M3_PROFILE, INT8_CONVROT_PROFILE):
-            raise RuntimeError('Dual Attention requires a validated FP8 E4M3 scaled or INT8-ConvRot H3 core.')
+        if options.get(WEIGHT_PROFILE_OPTION_KEY) not in (FP8_E4M3_PROFILE, INT8_CONVROT_PROFILE, W6A8_PROFILE):
+            raise RuntimeError('Dual Attention requires a validated FP8 E4M3, W6A8 or INT8-ConvRot H3 core.')
         if options.get('prefetch_dynamic_vbars', False):
             raise RuntimeError('Dual Exact Attention requires Dynamic VBAR prefetch to remain disabled.')
         if OPTION_KEY in options:
@@ -1556,6 +1894,9 @@ class _DualAttentionInstaller:
         if not blocks:
             raise RuntimeError('Dual Exact Attention expected MiniMax H3 blocks.')
         profile = options[WEIGHT_PROFILE_OPTION_KEY]
+        if profile in WINDOWED_VIDEO_PROFILES:
+            from .fp8_residual import install_final_windows
+            install_final_windows(patched, diffusion_model)
         state = DualExactAttentionState(secondary_index=_parse_secondary_device(secondary_device),
             weight_profile=profile, performance_floor_tokens=_dual_performance_floor(
                 profile, options=options, model_patches=getattr(model, 'patches', None)))

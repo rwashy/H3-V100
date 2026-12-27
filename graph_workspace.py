@@ -9,6 +9,17 @@ class SecondaryQKV:
         self.shape = (1, heads, tokens, head_dim)
         self.nbytes = 3 * heads * tokens * head_dim * 2
         self.qkv = None
+        self.input_buffer = None
+
+    def reserve_input(self, hidden):
+        # Called only on the secondary owner after its ordinary plan was refused.
+        with torch.cuda.device(self.device), torch.inference_mode():
+            try:
+                self.input_buffer = torch.empty((self.shape[2], hidden),
+                                                device=self.device, dtype=torch.float16)
+            except torch.cuda.OutOfMemoryError:
+                return 0
+            return self.input_buffer.nbytes
 
     def allocate(self):
         with torch.cuda.device(self.device), torch.inference_mode():
@@ -22,6 +33,7 @@ class SecondaryQKV:
 
     def release(self):
         with torch.cuda.device(self.device):
+            self.input_buffer = None
             self.qkv = None
             torch.cuda.synchronize(self.device)
 

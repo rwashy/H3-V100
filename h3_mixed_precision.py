@@ -13,7 +13,7 @@ from contextlib import contextmanager
 import torch
 from .dual_runtime import _fatal_device_failure
 from .device_support import is_sm70_device
-from . import qk_native, fp8_output_projection as fp8_output
+from . import io_native, qk_native, fp8_output_projection as fp8_output
 import comfy.model_management as model_management
 import comfy.quant_ops
 from .weight_profile import qkv_native_reserve_bytes
@@ -98,25 +98,28 @@ def _is_projection_weight_resource_error(exc):
 @contextmanager
 def _projection_weight_context(linear, device, dtype, options=None):
     """Pin one compute-precision projection weight for one invocation."""
-    from comfy.ops import CastBiasWeightContext
-    from .cast_failure_cleanup import dense_cast_weight
+    from contextlib import ExitStack
+    from .lora_precision import prepare
     if not hasattr(linear, '_forward'):
         raise _ProjectionWeightReuseUnsupported('H3 projection weight reuse requires ComfyUI Linear._forward.')
     if getattr(linear, 'pre_quant_scale', None) is not None:
         raise _ProjectionWeightReuseUnsupported('H3 projection weight reuse does not accept pre_quant_scale.')
-    with owned_casts((linear,), device, options if options is not None else {}, stage='projection'), CastBiasWeightContext(linear, input=None, dtype=dtype, device=device, bias_dtype=dtype, offloadable=True, compute_dtype=dtype, want_requant=False) as weights:
-        weight, bias = weights
-        weight = dense_cast_weight(weight, dtype)
-        yield (weight, bias)
+    with owned_casts((linear,), device, options if options is not None else {}, stage='projection'), ExitStack() as stack:
+        yield prepare(stack,linear,device,dtype,options)
 
 def _prepared_projection(linear, input_part, prepared_weight):
     from comfy.ops import run_every_op
     weight, bias = prepared_weight
     run_every_op()
+    if isinstance(weight, fp8_output.Readout):
+        return weight.project(input_part)
     return linear._forward(input_part, weight, bias)
 
-def _ordinary_projection(linear, value, options):
+def _ordinary_projection(linear, value, options, *, whole=False):
     with owned_casts((linear,), value.device, options, stage='projection'):
+        if whole or options.get('v100_h3_image_no_audio'):
+            from .lora_precision import whole_linear
+            return whole_linear(linear, value, options)
         return linear(value)
 
 def _projection_reuse_allowed(transformer_options, device, chunks, *, snapshot=None):
@@ -195,8 +198,20 @@ def _chunked_qk_rope(self, q, k, rope_freqs, transformer_options):
     chunk_tokens = max(1, int(transformer_options.get(QKV_CHUNK_TOKENS_OPTION_KEY, 1024)))
     q_out = q.view(tokens, self.heads, self.head_dim)
     k_out = k.view(tokens, self.heads, self.head_dim)
+    ops = None
+    if (io_native.ENABLE_QK_INPLACE and self.head_dim == 128 and q.is_cuda
+            and q.dtype == k.dtype == torch.float16 and q.is_contiguous() and k.is_contiguous()
+            and rope_freqs is not None and rope_freqs.dtype == torch.float32):
+        ops = io_native.qk_ops(q.device)
+        if ops is not None:
+            qw = model_management.cast_to(self.q_norm.weight, dtype=torch.float32, device=q.device)
+            kw = model_management.cast_to(self.k_norm.weight, dtype=torch.float32, device=q.device)
     for start in range(0, tokens, chunk_tokens):
         stop = min(tokens, start + chunk_tokens)
+        if ops is not None and ops.qk_inplace(q_out[start:stop], k_out[start:stop],
+                                               _slice_rope(rope_freqs, start, stop),
+                                               qw, kw, float(self.q_norm.eps)):
+            continue
         qc = q_out[start:stop].unsqueeze(0).float()
         kc = k_out[start:stop].unsqueeze(0).float()
         qc, kc = _normalize_rope_pair(self, qc, kc, _slice_rope(rope_freqs, start, stop), q.device, output_fp16=True)
@@ -259,6 +274,8 @@ def _select_audio_plan(q, audio_ranges, heads, head_dim, key_chunk):
         required = _estimate_audio_workspace_mib(audio_rows=audio_rows, heads=heads, head_dim=head_dim, key_chunk=key_chunk, query_chunk=64)
         return ('query-major', 64, required, 0.0, 'memory-query-failed')
 
+from . import audio_scores
+
 def _streaming_audio_attention_chunked(q, k, v, audio_ranges, heads, head_dim, *, key_chunk, query_chunk):
     outputs = []
     scale = head_dim ** (-0.5)
@@ -272,12 +289,9 @@ def _streaming_audio_attention_chunked(q, k, v, audio_ranges, heads, head_dim, *
             running_out = torch.zeros(qf.shape, dtype=torch.float32, device=q.device)
             for ks in range(0, k.shape[2], key_chunk):
                 ke = min(k.shape[2], ks + key_chunk)
-                scores = torch.matmul(qf, k[:, :, ks:ke].float().transpose(-2, -1)).mul_(scale)
-                block_max = scores.amax(dim=-1, keepdim=True)
-                new_max = torch.maximum(running_max, block_max)
-                correction = torch.exp(running_max - new_max)
-                probs = torch.exp(scores - new_max)
-                del scores, block_max
+                scores = torch.matmul(qf, k[:, :, ks:ke].float().transpose(-2, -1))
+                probs, new_max, correction = audio_scores.update(scores, running_max, scale)
+                del scores
                 running_sum.mul_(correction).add_(probs.sum(dim=-1, keepdim=True))
                 running_out.mul_(correction).add_(torch.matmul(probs, v[:, :, ks:ke].float()))
                 running_max = new_max
@@ -301,12 +315,9 @@ def _streaming_audio_attention_key_major(q, k, v, audio_ranges, heads, head_dim,
         vf = v[:, :, ks:ke].float()
         for state in states:
             qf, running_max, running_sum, running_out = state[2:]
-            scores = torch.matmul(qf, kf_t).mul_(scale)
-            block_max = scores.amax(dim=-1, keepdim=True)
-            new_max = torch.maximum(running_max, block_max)
-            correction = torch.exp(running_max - new_max)
-            probs = torch.exp(scores - new_max)
-            del scores, block_max
+            scores = torch.matmul(qf, kf_t)
+            probs, new_max, correction = audio_scores.update(scores, running_max, scale)
+            del scores
             running_sum.mul_(correction).add_(probs.sum(dim=-1, keepdim=True))
             running_out.mul_(correction).add_(torch.matmul(probs, vf))
             state[3] = new_max
@@ -314,9 +325,13 @@ def _streaming_audio_attention_key_major(q, k, v, audio_ranges, heads, head_dim,
         del kf_t, vf
     return [(qs, qe, (running_out / running_sum).transpose(1, 2).reshape(1, qe - qs, heads * head_dim)) for qs, qe, _qf, _running_max, running_sum, running_out in states]
 
-def _streaming_audio_attention(q, k, v, audio_ranges, heads, head_dim, key_chunk=1024, transformer_options=None):
+def _streaming_audio_attention(q, k, v, audio_ranges, heads, head_dim, key_chunk=1024, transformer_options=None, *, max_query_chunk=512):
     """Exact online-softmax audio attention with adaptive FP32 Query tiles."""
     loop_order, query_chunk, required_mib, usable_mib, reason = _select_audio_plan(q, audio_ranges, heads, head_dim, key_chunk)
+    if query_chunk > max_query_chunk:
+        if loop_order != 'key-major' or max_query_chunk not in (128, 256):
+            raise ValueError("Invalid audio query window")
+        query_chunk = max_query_chunk
     audio_rows = sum((int(stop) - int(start) for start, stop in audio_ranges))
     while True:
         try:
@@ -390,6 +405,90 @@ def _qkv_input_policy(self, x, transformer_options, *, use_fp16):
     local_qkv = bool(use_fp16) and _use_local_qkv_input(self, x, transformer_options, extreme_policy, driver_snapshot=driver_snapshot)
     return (extreme_policy, local_qkv)
 
+def _pretrim_graph_qkv(device, options, admission, output_bytes):
+    """Move the existing idle-cache trim ahead of graph growth on Windows.
+
+    Graph-owned Q/K/V cannot use inactive PyTorch pages directly. Waiting
+    until attention may leave hot keys/values on a slow memory path for
+    the lifetime of the graph. This optional request only trims idle pages;
+    it never raises the original VBAR demand or credits cached bytes.
+    """
+    import sys
+    if sys.platform != 'win32' or not admission or admission.get('performed'):
+        return admission
+    before = admission.get('after')
+    mib = 1024 ** 2
+    if not before or before.get('reclaimable_bytes', 0) < 512 * mib:
+        return admission
+    target = int(admission.get('target_free_bytes', 0)) + output_bytes
+    if before['free_bytes'] >= target:
+        return admission
+    from .runtime_memory import RUNTIME_KEY
+    from .weight_profile import FP8_E4M3_PROFILE, W6A8_PROFILE, weight_profile_from_options
+    state = options.get(RUNTIME_KEY)
+    if (not isinstance(state, dict) or state.get('qkv_graph_pretrim')
+            or weight_profile_from_options(options) not in (FP8_E4M3_PROFILE, W6A8_PROFILE)
+            or options.get('v100_h3_image_no_audio') or options.get(REFINER_OPTION_KEY)
+            or torch.is_grad_enabled() or torch.cuda.current_device() != device.index
+            or torch.cuda.is_current_stream_capturing()):
+        return admission
+    from .graph_capacity import active_primary_graph
+    if active_primary_graph(device) is None:
+        return admission
+    state['qkv_graph_pretrim'] = True
+    return request_cuda_headroom(
+        device, options, reason='qkv-graph-pretrim', required_free_bytes=target,
+        minimum_reclaimable_mib=512, snapshot=before, allow_vbar_release=False)
+
+
+def _temporary_value_scope(x, width, options, admission):
+    """Keep very large V storage releasable after the last query window.
+
+    The block graph may otherwise keep the attention high-water mark mapped
+    through Norm2. Keep Q/K on the existing graph and allocate V once, in
+    place, on the same stream. Never infer free memory from its byte count.
+    """
+    if (x.dtype != torch.float32 or x.ndim != 2 or x.shape[1] != 5376 or width != 7168
+            or torch.is_grad_enabled() or not options.get(SOL_STREAM_OUTPUT_OPTION_KEY)
+            or options.get(REFINER_OPTION_KEY) or options.get('v100_h3_image_no_audio')
+            or not options.get(AUDIO_RANGES_OPTION_KEY)
+            or not admission):
+        return None
+    from .weight_profile import weight_profile_from_options, FP8_E4M3_PROFILE
+    from .runtime_memory import CONTROLLER_KEY
+    pair = fp8_output.UPCOMING_PAIR.get()
+    if (weight_profile_from_options(options) != FP8_E4M3_PROFILE
+            or options.get(CONTROLLER_KEY) is None or pair is None or len(pair) != 4
+            or pair[0] is not options or pair[1] != x.device):
+        return None
+    dual = options.get('v100_h3_dual_exact_attention_state')
+    if dual is not None and (not pair[3].get('ordinary_dual')
+                             or getattr(dual, 'active_residual_checkpoint', None) is not None):
+        return None
+    snapshot = admission.get('after') or admission.get('before')
+    if not snapshot or snapshot['total_bytes'] <= 0:
+        return None
+    # Match the allocator's proportional soft floor. At this point two
+    # FP32 residual-width activations and three FP16 projections alone
+    # account for at least 75% of the device, before weights and scratch.
+    if x.shape[0] * width * 2 * 8 < snapshot['total_bytes']:
+        return None
+    if (torch.cuda.current_device() != x.device.index
+            or torch.cuda.is_current_stream_capturing() or not _is_v100_device(x.device)):
+        return None
+    from .graph_capacity import active_primary_graph
+    graph = active_primary_graph(x.device)
+    if graph is None or getattr(graph, '_stream', None) != torch.cuda.current_stream(x.device):
+        return None
+    from comfy import model_prefetch
+    from .fp8_pages import ACTIVE
+    session = ACTIVE.get()
+    pause = getattr(model_prefetch, 'pause_malloc_graph', None)
+    if session is None or not callable(pause):
+        return None
+    return pause, session, pair[3]
+
+
 def _qkv_projection(self, proj_x, transformer_options, local_fp16_scale=1.0, extreme_policy=None):
     """Project QKV, using separate contiguous outputs for long inference."""
     tokens = int(proj_x.shape[0])
@@ -406,7 +505,7 @@ def _qkv_projection(self, proj_x, transformer_options, local_fp16_scale=1.0, ext
         projection_input = proj_x
         if local_fp16_scale != 1.0:
             projection_input = (projection_input * (1.0 / local_fp16_scale)).half()
-        return _ordinary_projection(self.qkv_proj, projection_input, transformer_options).split(width, dim=-1)
+        return _ordinary_projection(self.qkv_proj, projection_input, transformer_options, whole=True).split(width, dim=-1)
     trimmed = None
     chunks = math.ceil(tokens / chunk_tokens)
     reuse_active = False
@@ -422,11 +521,34 @@ def _qkv_projection(self, proj_x, transformer_options, local_fp16_scale=1.0, ext
             from .phase_allocation import allocate_with_recovery
 
             def allocate_raw_outputs():
-                return tuple((torch.empty((tokens, width), dtype=torch.float16, device=proj_x.device) for _ in range(3)))
+                if value_scope is None:
+                    return tuple(torch.empty((tokens, width), dtype=torch.float16, device=proj_x.device) for _ in range(3))
+                pause, session, local = value_scope
+                local.pop('temporary_value_rows', None)
+                shape = (tokens, width)
+                q = torch.empty(shape, dtype=torch.float16, device=proj_x.device)
+                k = torch.empty_like(q)
+                # Only allocation is outside the graph. Restore the owner
+                # before running any projection, native op or OOM recovery.
+                with pause():
+                    try:
+                        v = torch.empty(shape, dtype=torch.float16, device=proj_x.device)
+                    except torch.cuda.OutOfMemoryError:
+                        v = None
+                if v is None:
+                    session.stats['temporary_value_fallback'] += 1
+                    v = torch.empty_like(q)
+                else:
+                    local['temporary_value_rows'] = tokens
+                    session.stats['temporary_value_allocations'] += 1
+                return q, k, v
 
             def allocate_outputs():
                 return allocate_with_recovery(allocate_raw_outputs, proj_x.device, transformer_options, required_bytes=3 * tokens * width * 2, reason='qkv-output-allocation')
             trimmed = request_cuda_headroom(proj_x.device, transformer_options, reason='qkv-native-stage', required_free_bytes=qkv_native_reserve_bytes(transformer_options, extreme=bool(extreme)), minimum_reclaimable_mib=128, allow_vbar_release=True)
+            trimmed = _pretrim_graph_qkv(proj_x.device, transformer_options, trimmed, 3 * tokens * width * 2)
+            value_scope = (_temporary_value_scope(proj_x, width, transformer_options, trimmed)
+                           if extreme and local_fp16_scale != 1.0 else None)
 
         def execute(prepared_weight=None):
             if reserved_outputs is None:
@@ -489,6 +611,41 @@ def _qkv_projection(self, proj_x, transformer_options, local_fp16_scale=1.0, ext
         layout = 'split-contiguous-prepared-weight' if reuse_active else 'split-contiguous'
     return (q_out, k_out, v_out)
 
+def _projection_audio_ranges(audio, tokens):
+    """Preserve the FP32 GEMM shape when the audio planner changes tile size."""
+    spans = []
+    for a, b in sorted((int(x[0]), int(x[1])) for x in (audio or ())):
+        left, right = max(0, a), min(tokens, b)
+        if left >= right:
+            continue
+        if spans and left <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], right))
+        else:
+            spans.append((left, right))
+    return tuple(spans)
+
+
+def _output_scale(linear, options, tokens, audio):
+    # Both consumers below project the full hidden width. A dual request may
+    # have bypassed admission, lost the peer or retried on the primary. Select
+    # the full-width policy locally, without changing the next layer's shards.
+    if fp8_output.w6_allowed(linear, options):
+        rows = tokens - sum(b - a for a, b in _projection_audio_ranges(audio, tokens))
+        return fp8_output.checkpoint_scale(linear, options, video_rows=rows)
+    if not options.get(fp8_output.SINGLE, False):
+        if not options.get(fp8_output.MERGED):
+            return fp8_output.checkpoint_scale(linear, options)
+        options = {**options, fp8_output.SINGLE: True}
+    rows = tokens - sum(b - a for a, b in _projection_audio_ranges(audio, tokens))
+    return fp8_output.checkpoint_scale(linear, options, video_rows=rows)
+
+
+def _output_weight(dense, scale, options):
+    if isinstance(scale, fp8_output.SingleScale):
+        return fp8_output.prepare(dense, scale, options=options)
+    return fp8_output.prepare(dense, scale)
+
+
 def _out_projection(self, out, transformer_options, *, half_source=False, audio_ranges=()):
     """Bound the quantized output-projection accumulation above 38K tokens."""
     tokens = int(out.shape[0])
@@ -499,13 +656,27 @@ def _out_projection(self, out, transformer_options, *, half_source=False, audio_
     if extreme:
         chunk_tokens = min(chunk_tokens, extreme_chunk_tokens)
 
-    scale = fp8_output.checkpoint_scale(self.out_proj, transformer_options) if half_source else None
+    scale = _output_scale(self.out_proj, transformer_options, tokens, audio_ranges) if half_source else None
     if scale is not None and not (torch.is_grad_enabled() and out.requires_grad):
         try:
             with _projection_weight_context(self.out_proj, out.device, torch.float32, transformer_options) as (dense, bias):
-                weight = fp8_output.prepare(dense, scale) if bias is None else dense
-                if isinstance(weight, fp8_output.Prepared):
+                weight = _output_weight(dense, scale, transformer_options) if bias is None else dense
+                single = isinstance(scale, (fp8_output.SingleScale, fp8_output.W6Readout))
+                if not isinstance(weight, fp8_output.Prepared) and (
+                        single or (weight is dense and dense.dtype == out.dtype == torch.float32)):
+                    # The full matrix is already live. Use the same prepared
+                    # weight even when verification or the memory check failed.
                     if not enabled or tokens <= threshold:
+                        return _prepared_projection(self.out_proj, out, (dense, bias))
+                    result = out.new_empty((tokens, dense.shape[0]))
+                    for start in range(0, tokens, chunk_tokens):
+                        part = out[start:start + chunk_tokens]
+                        result[start:start + len(part)].copy_(_prepared_projection(self.out_proj, part, (dense, bias)))
+                    return result
+                if isinstance(weight, fp8_output.Prepared):
+                    if single:
+                        audio_ranges = _projection_audio_ranges(audio_ranges, tokens)
+                    if tokens <= chunk_tokens or (not single and (not enabled or tokens <= threshold)):
                         return fp8_output.project(out, weight, 0, audio_ranges, half_source=True)
                     result = out.new_empty((tokens, dense.shape[0]))
                     for start in range(0, tokens, chunk_tokens):
@@ -524,7 +695,7 @@ def _out_projection(self, out, transformer_options, *, half_source=False, audio_
             return _ordinary_projection(self.out_proj, part, transformer_options)
         return _prepared_projection(self.out_proj, part, prepared_weight)
     if not enabled or tokens <= threshold:
-        return project(out)
+        return _ordinary_projection(self.out_proj, out, transformer_options, whole=True)
     trimmed, reuse_snapshot = _trim_qkv_cache_if_needed(out.device, transformer_options, reason='output-projection-entry', return_snapshot=True)
     chunks = math.ceil(tokens / chunk_tokens)
     reuse_active = False
@@ -564,6 +735,59 @@ def _out_projection(self, out, transformer_options, *, half_source=False, audio_
             result = execute()
     return result
 
+def _shared_readout(linear, q, options):
+    """Use the same video and FP32 audio ranges in full and streamed Flash."""
+    from .weight_profile import FP8_E4M3_PROFILE, WEIGHT_PROFILE_OPTION_KEY
+    compatible = (options.get(WEIGHT_PROFILE_OPTION_KEY) == FP8_E4M3_PROFILE
+                  and getattr(linear, 'quant_format', None) == 'float8_e4m3fn'
+                  and not getattr(linear, 'weight_function', None))
+    if (torch.is_grad_enabled() or not options.get(SOL_STREAM_OUTPUT_OPTION_KEY)
+            or not options.get('v100_flash_attention_enabled')
+            or not options.get(PROJECTION_WEIGHT_REUSE_OPTION_KEY)
+            or not options.get(EXPERIMENTAL_FP16_OPTION_KEY)
+            or not (compatible or fp8_output.w6_allowed(linear, options)
+                    or (q.size(2) >= 256 and fp8_output.w6_native_allowed(linear, options)))
+            or options.get(REFINER_OPTION_KEY) or options.get('v100_h3_image_no_audio')
+            or not hasattr(linear, '_forward') or getattr(linear, 'pre_quant_scale', None) is not None
+            or 'forward' in vars(linear) or getattr(linear, '_forward_hooks', None)
+            or getattr(linear, '_forward_pre_hooks', None)
+            or getattr(linear, 'bias_function', None)
+            or q.size(0) != 1 or q.size(-1) != 128 or not _is_v100_device(q.device)):
+        return False
+    return True
+
+
+def _short_flash_audio(q, k, v, audio_ranges, options):
+    """Spend the two FP16 Q/K buffers' size on FP32 V before they exist."""
+    if (q.dtype != torch.float32 or k.dtype != torch.float32 or v.dtype != torch.float16
+            or q.shape != k.shape or q.shape != v.shape
+            or not hasattr(torch.backends.cuda, 'can_use_efficient_attention')
+            or not hasattr(torch.backends.cuda, 'SDPAParams')):
+        return None
+    from .flash_attention import EXACT_STREAM_MIN_TOKENS, MIN_TOKENS_KEY
+    tokens = q.size(2)
+    threshold = max(EXACT_STREAM_MIN_TOKENS, int(options.get(QKV_CHUNK_THRESHOLD_OPTION_KEY, 38000)))
+    if not int(options.get(MIN_TOKENS_KEY, 1024)) <= tokens < threshold:
+        return None
+    if not audio_ranges or any(not 0 <= a < b <= tokens for a, b in audio_ranges):
+        return None
+    try:
+        vf = v.float()
+        results = []
+        for a, b in audio_ranges:
+            query = q[:, :, a:b]
+            params = torch.backends.cuda.SDPAParams(query, k, vf, None, 0., False, False)
+            # Do not opt the low-memory route into the quadratic math backend.
+            if not torch.backends.cuda.can_use_efficient_attention(params):
+                return None
+            y = torch.nn.functional.scaled_dot_product_attention(query, k, vf)
+            results.append((a, b, y.transpose(1, 2).reshape(1, b - a, -1)))
+        return results
+    except torch.cuda.OutOfMemoryError:
+        # Neither the input nor the planner has been modified yet.
+        return None
+
+
 def _is_sol_range_stream(value):
     return bool(getattr(value, '_h3_v100_sol_range_stream', False))
 
@@ -588,26 +812,36 @@ def _project_attention_chunks_into_input(self, target, chunks, transformer_optio
     """
     started = False
 
-    def execute(prepared_weight=None, fp8_weight=None):
+    def execute(prepared_weight=None, fp8_weight=None, *, single=False):
         nonlocal started
         audio_ranges = tuple((a, b) for a, b, _ in audio_outputs or ())
+        if isinstance(fp8_weight, fp8_output.Prepared) and single:
+            # Keep the original tiles for the audio overwrite. Only projection
+            # needs canonical contiguous spans, always clipped by this stream.
+            audio_ranges = _projection_audio_ranges(audio_ranges, int(target.shape[0]))
         for start, source in chunks:
             started = True
             rows = int(source.shape[2]) if source.ndim == 4 else int(source.shape[1])
-            if source.ndim == 4:
-                part = source.transpose(1, 2).reshape(rows, -1).float()
-            else:
-                part = source[0].float()
-            _replace_streamed_audio_rows(part, int(start), audio_outputs)
+            part = source.transpose(1, 2).reshape(rows, -1) if source.ndim == 4 else source[0]
+            # Match the dual readout. A video-only tensor-core projection
+            # consumes FP16 directly. A mixed window always needs FP32 audio.
+            if (not isinstance(fp8_weight, fp8_output.Prepared) or not source.is_cuda or source.dtype != torch.float16
+                    or any(a < start + rows and b > start for a, b in audio_ranges)):
+                part = part.float()
+                _replace_streamed_audio_rows(part, int(start), audio_outputs)
             if isinstance(fp8_weight, fp8_output.Prepared):
                 projected = fp8_output.project(part, fp8_weight, int(start), audio_ranges, half_source=source.dtype == torch.float16)
             elif prepared_weight is None:
                 projected = _ordinary_projection(self.out_proj, part, transformer_options)
             else:
                 projected = _prepared_projection(self.out_proj, part, prepared_weight)
-            if use_fp16:
-                projected = projected.float().mul_(_ATTENTION_FP16_SCALE)
-            target[int(start):int(start) + rows].copy_(projected)
+            dst = target[int(start):int(start) + rows]
+            if use_fp16 and projected.dtype == dst.dtype == torch.float32 and not torch.is_grad_enabled():
+                torch.mul(projected, _ATTENTION_FP16_SCALE, out=dst)
+            else:
+                if use_fp16:
+                    projected = projected.float().mul_(_ATTENTION_FP16_SCALE)
+                dst.copy_(projected)
             del source, part, projected
         return target
     reuse_requested = bool(transformer_options.get(PROJECTION_WEIGHT_REUSE_OPTION_KEY, False) and transformer_options.get(EXPERIMENTAL_FP16_OPTION_KEY, False))
@@ -616,8 +850,9 @@ def _project_attention_chunks_into_input(self, target, chunks, transformer_optio
         try:
             with _projection_weight_context(self.out_proj, target.device, torch.float32, transformer_options) as prepared_weight:
                 dense, bias = prepared_weight
-                scale = fp8_output.checkpoint_scale(self.out_proj, transformer_options) if bias is None and use_fp16 else None
-                result = execute(prepared_weight, fp8_output.prepare(dense, scale))
+                scale = _output_scale(self.out_proj, transformer_options, int(target.shape[0]), audio_outputs) if bias is None and use_fp16 else None
+                result = execute(prepared_weight, _output_weight(dense, scale, transformer_options),
+                                 single=isinstance(scale, (fp8_output.SingleScale, fp8_output.W6Readout)))
             return result
         except _ProjectionWeightReuseUnsupported:
             pass
@@ -638,6 +873,7 @@ def _consume_sol_range_stream(self, target, stream, transformer_options, *, audi
         for start, out, lse in stream:
             del lse
             yield (start, out)
+            del out
     failure = None
     try:
         return _project_attention_chunks_into_input(self, target, sparse_chunks(), transformer_options, audio_outputs=audio_outputs, use_fp16=use_fp16)
@@ -684,11 +920,20 @@ def h3_v100_attention_forward(self, x, rope_freqs=None, transformer_options={}):
     if proj_x is not x:
         del proj_x
     adaptive_qk = bool(use_fp16 and transformer_options.get(QKV_CHUNKING_OPTION_KEY, False) and (s > int(transformer_options.get(QKV_CHUNK_THRESHOLD_OPTION_KEY, 38000))) and (rope_freqs is not None))
-    if use_fp16 and (not adaptive_qk):
+    image_inputs = None
+    if (use_fp16 and not audio_ranges and transformer_options.get('v100_h3_image_no_audio')
+            and not transformer_options.get(REFINER_OPTION_KEY)):
+        from .image_w4_qk import prepare as prepare_image_inputs
+        image_inputs = prepare_image_inputs(self, q, k, v, rope_freqs, transformer_options)
+    image_fused_qk = image_inputs is not None
+    if use_fp16 and not adaptive_qk and image_inputs is None:
         q = q.float()
         k = k.float()
     v = v.view(s, self.heads, self.head_dim)
-    if adaptive_qk:
+    if image_inputs is not None:
+        q, k, v = image_inputs
+        del image_inputs
+    elif adaptive_qk:
         q, k = _chunked_qk_rope(self, q, k, rope_freqs, transformer_options)
     elif rope_freqs is not None:
         q = q.view(1, s, self.heads, self.head_dim)
@@ -699,6 +944,13 @@ def h3_v100_attention_forward(self, x, rope_freqs=None, transformer_options={}):
     else:
         q = self.q_norm(q.view(s, self.heads, self.head_dim))
         k = self.k_norm(k.view(s, self.heads, self.head_dim))
+    if transformer_options.get('_h3_w4_ref_slice') is not None:
+        from .image_reference import live,SLICE
+        a,b=transformer_options[SLICE]
+        if q.size(0)==s:
+            q=live(q,a,b)
+        elif not image_fused_qk or q.size(0)!=s-(b-a):
+            raise RuntimeError('Unexpected W4 replay Q row count')
     q = q.transpose(0, 1).unsqueeze(0)
     k = k.transpose(0, 1).unsqueeze(0)
     v = v.transpose(0, 1).unsqueeze(0)
@@ -709,18 +961,34 @@ def h3_v100_attention_forward(self, x, rope_freqs=None, transformer_options={}):
     if use_fp32_audio_attention and adaptive_qk:
         precomputed_audio_outputs = _streaming_audio_attention(q, k, v, audio_ranges, self.heads, self.head_dim, key_chunk=max(1, int(transformer_options.get(QKV_CHUNK_TOKENS_OPTION_KEY, 1024))), transformer_options=transformer_options)
     if use_fp32_audio_attention:
+        shared_readout = _shared_readout(self.out_proj, q, transformer_options)
+        if not adaptive_qk and shared_readout:
+            precomputed_audio_outputs = _short_flash_audio(q, k, v, audio_ranges, transformer_options)
         with _audio_overwrite_contract(transformer_options):
             attention_out = optimized_attention(q.half(), k.half(), v.half(), self.heads, mask=None, skip_reshape=True, transformer_options=transformer_options)
         if _is_sol_range_stream(attention_out):
             audio_outputs = precomputed_audio_outputs
             if audio_outputs is None:
                 audio_outputs = _streaming_audio_attention(q, k, v, audio_ranges, self.heads, self.head_dim, key_chunk=max(1, int(transformer_options.get(QKV_CHUNK_TOKENS_OPTION_KEY, 1024))), transformer_options=transformer_options)
+            q = k = v = None  # The stream owns its half inputs through any retry.
             result = _consume_sol_range_stream(self, x, attention_out, transformer_options, audio_outputs=audio_outputs, use_fp16=True)
             attention_out = q = k = v = None
             audio_outputs = precomputed_audio_outputs = None
             _reserve_post_attention_fp32_activation(result, transformer_options, s)
             return result
         half_source = attention_out.dtype == torch.float16
+        if (shared_readout and precomputed_audio_outputs is not None and half_source
+                and attention_out.shape == (1, s, self.heads * self.head_dim)):
+            from .exact_flash_range import full_output_chunks
+            from .flash_attention import EXACT_STREAM_CHUNK_TOKENS
+            del q, k, v
+            chunks = full_output_chunks(attention_out, audio_ranges, EXACT_STREAM_CHUNK_TOKENS)
+            result = _project_attention_chunks_into_input(self, x, chunks, transformer_options,
+                                                           audio_outputs=precomputed_audio_outputs)
+            del attention_out, chunks, precomputed_audio_outputs
+            if adaptive_qk:
+                _reserve_post_attention_fp32_activation(result, transformer_options, s)
+            return result
         if adaptive_qk:
             audio_outputs = precomputed_audio_outputs
             if audio_outputs is None:
@@ -752,14 +1020,27 @@ def h3_v100_attention_forward(self, x, rope_freqs=None, transformer_options={}):
             attention_out = q = k = v = None
             _reserve_post_attention_fp32_activation(result, transformer_options, s)
             return result
-        if adaptive_qk:
+        if adaptive_qk or image_fused_qk:
+            # Only change image lifetimes together with the windowed path.
             del q, k, v
-            _trim_and_log(x.device, transformer_options, 'fp32-attention-promotion')
+            if adaptive_qk:
+                _trim_and_log(x.device, transformer_options, 'fp32-attention-promotion')
         out = attention_out.to(residual_dtype)
         del attention_out
     else:
         out = optimized_attention(q, k, v, self.heads, mask=None, skip_reshape=True, transformer_options=transformer_options)
-    result = _out_projection(self, out.squeeze(0), transformer_options, half_source=half_source, audio_ranges=audio_ranges)
+    if transformer_options.get("v100_h3_image_no_audio"):
+        from . import image_w4_output
+        from .weight_profile import W4A8_IMAGE_PROFILE, WEIGHT_PROFILE_OPTION_KEY
+        token = image_w4_output.in_projection.set(
+            transformer_options.get(WEIGHT_PROFILE_OPTION_KEY) == W4A8_IMAGE_PROFILE
+            and not transformer_options.get(REFINER_OPTION_KEY))
+        try:
+            result = _out_projection(self, out.squeeze(0), transformer_options, half_source=half_source, audio_ranges=audio_ranges)
+        finally:
+            image_w4_output.in_projection.reset(token)
+    else:
+        result = _out_projection(self, out.squeeze(0), transformer_options, half_source=half_source, audio_ranges=audio_ranges)
     if use_fp16:
         result = result.float().mul_(_ATTENTION_FP16_SCALE)
     if adaptive_qk:
@@ -784,7 +1065,9 @@ def _audio_ranges_from_mod_segments(mod_segments, sequence_length):
 
 def _make_h3_block_forward(original_forward, block_index, block_count):
     """Expose audio row ranges only while the corresponding block is running."""
-    from .block_lifetime import compatible, forward as lifetime_forward, tiled_w6_block
+    from .block_lifetime import compatible, forward as lifetime_forward, tiled_w6_block, grouped_block
+    from .grouped_mlp import MIN_WINDOW_ROWS
+    from .fp8_residual import fp8_windows
     from .weight_profile import WEIGHT_PROFILE_OPTION_KEY, W6A8_PROFILE
     lifetime_compatible = compatible(getattr(original_forward, '__func__', original_forward))
     attention_compatible = compatible(getattr(original_forward, '__func__', original_forward), with_attention=True)
@@ -809,9 +1092,27 @@ def _make_h3_block_forward(original_forward, block_index, block_count):
                 active = bool(getattr(getattr(norm_forward, '__func__', norm_forward), norm_marker, False) and x.device.type == 'cuda' and (x.dtype == torch.float32) and (x.ndim == 2) and (not torch.is_grad_enabled()))
                 token = CURRENT_OPTIONS.set(transformer_options) if active else None
                 try:
+                    # Dual wrappers reach finish() themselves. Keep custom forwards
+                    # intact and only replace either verified Comfy block signature.
+                    if (active and ((attention_compatible and kwargs.keys() <= {'attention'})
+                                    or (lifetime_compatible and not kwargs))
+                            and fp8_windows(x, transformer_options)):
+                        from .tokenwise_chunking import PATCH_MARKER
+                        if getattr(self.mlp.forward, PATCH_MARKER, False):
+                            # The fourth field belongs only to this block call.
+                            # Keep no V view or allocator marker across steps.
+                            pair = fp8_output.UPCOMING_PAIR.set((transformer_options, x.device, self.mlp, {}))
+                            try:
+                                return grouped_block(self, x, t_emb, mod_segments, rope_freqs, transformer_options, **kwargs)
+                            finally:
+                                fp8_output.UPCOMING_PAIR.reset(pair)
                     if (active and attention_compatible and transformer_options.get(WEIGHT_PROFILE_OPTION_KEY) == W6A8_PROFILE
-                            and x.numel() * x.element_size() >= W6_TILED_MLP_MIN_BYTES and kwargs.keys() <= {'attention'}):
-                        from .tokenwise_chunking import INSIDE_TILED_BLOCK
+                            and len(x) >= MIN_WINDOW_ROWS and kwargs.keys() <= {'attention'}):
+                        from .tokenwise_chunking import INSIDE_TILED_BLOCK, PATCH_MARKER
+                        if getattr(self.mlp.forward, PATCH_MARKER, False):
+                            return grouped_block(self, x, t_emb, mod_segments, rope_freqs, transformer_options, **kwargs)
+                        if x.numel() * x.element_size() < W6_TILED_MLP_MIN_BYTES:
+                            return original_forward(x, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options, **kwargs)
                         outer_tile = INSIDE_TILED_BLOCK.set(True)
                         try:
                             return tiled_w6_block(self, x, t_emb, mod_segments, rope_freqs, transformer_options, **kwargs)
@@ -823,7 +1124,18 @@ def _make_h3_block_forward(original_forward, block_index, block_count):
                 finally:
                     if token is not None:
                         CURRENT_OPTIONS.reset(token)
-            return call_original()
+            from . import fp8_lookahead
+            transfer=fp8_lookahead.begin(self,x,transformer_options)
+            try:
+                return call_original()
+            finally:
+                try:
+                    fp8_lookahead.end(transfer)
+                finally:
+                    state=fp8_lookahead.ACTIVE.get()
+                    if state is not None and state.host_job is not None:
+                        from .fp8_host_hint import finish
+                        finish(state)
         finally:
             if previous is missing:
                 transformer_options.pop(AUDIO_RANGES_OPTION_KEY, None)
@@ -869,6 +1181,20 @@ def _make_condition_forward(original_forward):
         return original_forward(x.float(), *args, **kwargs)
     setattr(h3_v100_condition_forward, CONDITION_PATCH_MARKER, True)
     return h3_v100_condition_forward
+
+def _stateless_forward(module, marker, build, **kwargs):
+    """Retain an installed stateless wrapper when cloning a live Comfy model.
+
+    Clones can observe the preceding sampler's installed methods before Comfy
+    removes them. Register the method on this clone too. Do not build a chain
+    of precision wrappers or lose the bounded norm on every other switch.
+    """
+    current = module.forward
+    if (isinstance(current, types.MethodType) and current.__self__ is module
+            and getattr(current.__func__, marker, False)):
+        return current
+    return types.MethodType(build(current, **kwargs), module)
+
 
 def _is_our_patch(value):
     function = getattr(value, '__func__', value)
@@ -917,7 +1243,8 @@ class H3V100MixedPrecision:
         existing_condition = patched_model.object_patches.get(condition_key)
         condition_patched = 0
         if existing_condition is None:
-            patched_model.add_object_patch(condition_key, types.MethodType(_make_condition_forward(condition_proj.forward), condition_proj))
+            patched_model.add_object_patch(
+                condition_key, _stateless_forward(condition_proj, CONDITION_PATCH_MARKER, _make_condition_forward))
             condition_patched = 1
         elif not getattr(getattr(existing_condition, '__func__', existing_condition), CONDITION_PATCH_MARKER, False):
             raise RuntimeError(f'MiniMax H3 V100 condition safety found another patch at {condition_key}.')
@@ -925,7 +1252,8 @@ class H3V100MixedPrecision:
             refiner_key = f'diffusion_model.token_refiner.blocks.{index}.forward'
             existing_refiner = patched_model.object_patches.get(refiner_key)
             if existing_refiner is None:
-                patched_model.add_object_patch(refiner_key, types.MethodType(_make_refiner_block_forward(refiner_block.forward), refiner_block))
+                patched_model.add_object_patch(
+                    refiner_key, _stateless_forward(refiner_block, REFINER_BLOCK_PATCH_MARKER, _make_refiner_block_forward))
             elif not getattr(getattr(existing_refiner, '__func__', existing_refiner), REFINER_BLOCK_PATCH_MARKER, False):
                 raise RuntimeError(f'MiniMax H3 V100 refiner safety found another patch at {refiner_key}.')
             refiner_attention_key = f'diffusion_model.token_refiner.blocks.{index}.attn.forward'
@@ -940,8 +1268,11 @@ class H3V100MixedPrecision:
                 norm = getattr(block, norm_name, None)
                 if norm is not None:
                     norm_key = f'diffusion_model.blocks.{index}.{norm_name}.forward'
-                    existing_norm = patched_model.object_patches.get(norm_key, norm.forward)
-                    if not getattr(getattr(existing_norm, '__func__', existing_norm), norm_marker, False):
+                    existing_norm = patched_model.object_patches.get(norm_key)
+                    if existing_norm is None:
+                        patched_model.add_object_patch(norm_key, _stateless_forward(
+                            norm, norm_marker, make_bounded_norm, stage=norm_name))
+                    elif not getattr(getattr(existing_norm, '__func__', existing_norm), norm_marker, False):
                         patched_model.add_object_patch(norm_key, types.MethodType(make_bounded_norm(existing_norm, stage=norm_name), norm))
             block_key = f'diffusion_model.blocks.{index}.forward'
             existing_block = patched_model.object_patches.get(block_key)

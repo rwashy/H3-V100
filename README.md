@@ -1,11 +1,36 @@
-# H3 V100 Optimize 2.1.0
+# H3 V100 Optimize · v3.0.0
 
-[简体中文](README_zh-CN.md) · [Release results](RELEASE_NOTES.md) · [Notices](NOTICE.md)
+面向 Windows 和 Tesla V100 的 ComfyUI 节点。支持 MiniMax H3 文生视频、参考图生视频、文生图和多参考图编辑。
 
-Windows x64, CPython 3.12, PyTorch 2.8.0+cu128, V100 SM70. Use an H3-capable ComfyUI installation with DynamicVRAM enabled. Optional W4 and video VAE kernels use a compatible CuPy installation. W4 image inference was validated with ComfyUI 0.46.4, comfy-kitchen 0.2.41 and CuPy 13.6.0.
+[下载发布包](https://github.com/rwashy/H3-V100/releases) · [更新说明与完整实测](RELEASE_NOTES.md) · [量化与显存策略](QUANT_ROUTES.md) · [源码](SOURCE.md) · [许可与致谢](NOTICE.md)
 
-Stop ComfyUI, move previous copies outside custom_nodes and extract both node directories directly into ComfyUI/custom_nodes. Restart. Connect the model after the LoRA loader to H3 V100 Optimize and use its output for both samplers. W4A8 image inference uses single-GPU Flash and EasyCache Off. Avoid fast fp16_accumulation for H3 video.
+## 支持范围
 
-For optimized video decoding, connect the video VAE loader to H3 V100 Video VAE Optimize and its output to the existing VAE Decode node. Use the original VAE for encoding and the original audio branch. Final + Auto chooses the decode schedule. Single and Dual override the preference. For native decoding connect the original VAE directly to VAE Decode.
+| 模型 | 设备 | 主要优化 |
+|---|---|---|
+| FP8、W6A8 视频 | 单卡、双卡 | 加权 SOL、EasyCache、分块与权重复用 |
+| INT8 ConvRot 视频 | 单卡、双卡 | Flash 注意力，限兼容的量化布局 |
+| W4A8 图像 | 单卡 | 参考特征跨步复用、QKV 融合、按需传输 |
 
-Both Flash operators and their Windows binary match v2.0.3. The optional SOL route planner is distributed separately within the node directory. See [corresponding source](SOURCE.md).
+预编译环境为 Windows x64、SM70、CPython 3.12、PyTorch 2.8.0+cu128。需支持 H3 和 DynamicVRAM 的 ComfyUI。**从 v2.1.0 升级需替换主节点。**
+
+## v3.0 主要改进
+
+- **视频采样**　新增 Ultra Fast 预览档。单卡和双卡都能按层校准 SOL，收益不足时回退到 Flash。EasyCache 命中时可同时跳过音视频主干计算。
+- **长视频**　按主存和显存余量调整分块、权重驻留和双卡分工。中转空间不足时优先缩减缓冲，尽量保持双卡运行。
+- **LoRA**　FP8 支持单 LoRA 低秩投影和多 LoRA 拼接投影，切换模型、LoRA 或强度后重新校验缓存。
+- **图像编辑**　复用未变的参考图编码和采样中的参考特征，减少重复计算与传输。修复中文路径下紧凑 QKV 内核加载失败的问题。
+
+## 性能实测
+
+单张 V100-SXM2 16 GiB，本地 NVMe。下表为发布前各阶段的热启动完整生成耗时，每项计时一次。
+
+| 任务 | v2.1.0 | v3.0 系列 | 耗时减少 |
+|---|---:|---:|---:|
+| 文生视频 · 864×480 · 124 帧 · 4 步 | 144.4 秒 | 96.9 秒 | 32.9% |
+| 文生图 · 2048×2048 · 6 步 | 36.8 秒 | 33.1 秒 | 9.9% |
+| 双参考编辑 · 2048×2048 · 6 步 | 120.8 秒 | 100.4 秒 | 16.9% |
+
+视频对比使用 v2.1.0 的 Speed 和 v3.0 的 Ultra Fast。后者可能损失动作和纹理细节，**32.9% 仅代表这组预览设置的耗时变化**。
+
+冻结版在双 V100 16 GiB、128 GiB 主存上通过文生视频生成了两条 1920×1088、362 帧的有声短片，整片分别用时 26 分 08 秒和 26 分 25 秒。

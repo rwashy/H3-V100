@@ -1,16 +1,17 @@
 """Bounded-memory execution for explicitly validated token-wise modules."""
 import logging
 import math
+import sys
 import types
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 import torch
-from . import mlp_native
+from . import io_native, mlp_native, grouped_mlp
 from .native_dynamic_vbar import CONTROLLER_KEY
 from .phase_allocation import allocate_with_recovery
 from .cast_failure_cleanup import owned_casts
 from .runtime_memory import _runtime_state, RUNTIME_KEY, memory_snapshot, request_cuda_headroom
-from .weight_profile import FP8_E4M3_PROFILE, weight_profile_from_options
+from .weight_profile import FP8_E4M3_PROFILE, WINDOWED_VIDEO_PROFILES, weight_profile_from_options
 LOGGER = logging.getLogger('V100TokenChunking')
 PATCH_MARKER = '_v100_tokenwise_chunking'
 ORIGINAL_FORWARD_ATTR = '_v100_tokenwise_original_forward'
@@ -57,11 +58,12 @@ def _unwrap_our_forward(value):
         current = getattr(function, ORIGINAL_FORWARD_ATTR, None)
     raise RuntimeError('H3 MLP chunking could not recover its original forward.')
 
-def _call_mlp(module, original_forward, x, transformer_options, block_index, prepared_weights=None, native_swiglu_out=None, native_result_output=None, native_result_element_offset=0):
+def _call_mlp(module, original_forward, x, transformer_options, block_index, prepared_weights=None, native_swiglu_out=None, native_result_output=None, native_result_element_offset=0, window_store=None):
     if not transformer_options.get(EXPERIMENTAL_FP16_KEY, False):
         return original_forward(x)
+    from .lora_precision import whole_linear
     if prepared_weights is None:
-        up = module.fc1(x.half())
+        up = whole_linear(module.fc1, x.half(), transformer_options)
     else:
         fc1_weight, fc1_bias, fc2_weight, fc2_bias = prepared_weights
         from comfy.ops import run_every_op
@@ -80,12 +82,18 @@ def _call_mlp(module, original_forward, x, transformer_options, block_index, pre
             del gate, value, scaled_value
             swiglu.mul_(1.0 / _SWIGLU_FC2_SCALE)
         del up
-        if prepared_weights is None:
-            projected = module.fc2(swiglu)
+        if prepared_weights is None or fc2_weight is None:
+            projected = whole_linear(module.fc2, swiglu, transformer_options)
         else:
             run_every_op()
             projected = module.fc2._forward(swiglu, fc2_weight, fc2_bias)
         restore_scale = _SWIGLU_BRANCH_SCALE * _SWIGLU_FC2_SCALE
+        if window_store is not None:
+            if not native_active or restore_scale != 256.0:
+                raise io_native.RetryWindow
+            window, start = window_store
+            window.store(projected, native_result_output, start)
+            return native_result_output
         if native_active:
             if native_result_output is None:
                 native_result_output = torch.empty(projected.shape, dtype=torch.float32, device=projected.device)
@@ -103,8 +111,8 @@ def _call_mlp(module, original_forward, x, transformer_options, block_index, pre
     gate, value = up.chunk(2, dim=-1)
     swiglu = torch.nn.functional.silu(gate.float()).mul_(value.float())
     fc2_input = (swiglu / 256.0).half()
-    if prepared_weights is None:
-        projected = module.fc2(fc2_input)
+    if prepared_weights is None or fc2_weight is None:
+        projected = whole_linear(module.fc2, fc2_input, transformer_options)
     else:
         run_every_op()
         projected = module.fc2._forward(fc2_input, fc2_weight, fc2_bias)
@@ -140,7 +148,7 @@ def _mlp_weight_pair_driver_target_bytes(module, transformer_options):
     target = math.ceil(estimated_peak * _FP8_MLP_WEIGHT_PAIR_SAFETY_RATIO)
     return math.ceil(target / mib) * mib
 
-def _request_fp8_mlp_pair_headroom(module, device, transformer_options, *, snapshot=None, allow_vbar_release=True):
+def _request_fp8_mlp_pair_headroom(module, device, transformer_options, *, snapshot=None, allow_vbar_release=True, partial_trim=False):
     """Recover the FP8 pair budget, then admit against measured driver headroom."""
     target = _mlp_weight_pair_driver_target_bytes(module, transformer_options)
     if snapshot is None:
@@ -155,10 +163,15 @@ def _request_fp8_mlp_pair_headroom(module, device, transformer_options, *, snaps
     can_release = allow_vbar_release and callable(getattr(transformer_options.get(CONTROLLER_KEY), 'release_unpinned', None))
     if reclaimable_bytes < deficit and not can_release:
         return {'requested': False, 'performed': False, 'satisfied': False, 'before': snapshot, 'after': snapshot, 'target_free_bytes': target, 'reason': 'insufficient-reclaimable-deficit'}
+    trim_mib = max(1, math.ceil(deficit / 1024**2))
+    # A partial allocator return can avoid evicting the same number of
+    # weight pages. Ignore small fragments unless they cover the deficit.
+    if partial_trim and can_release and reclaimable_bytes >= 128 * 1024**2:
+        trim_mib = min(128, trim_mib)
     try:
         result = request_cuda_headroom(
             device, transformer_options, reason='mlp-weight-pair', required_free_bytes=target,
-            snapshot=snapshot, minimum_reclaimable_mib=max(1, math.ceil(deficit / 1024**2)),
+            snapshot=snapshot, minimum_reclaimable_mib=trim_mib,
             allow_vbar_release=can_release)
     except (RuntimeError, MemoryError) as exc:
         oom = isinstance(exc, (torch.cuda.OutOfMemoryError, MemoryError)) or any(
@@ -169,6 +182,36 @@ def _request_fp8_mlp_pair_headroom(module, device, transformer_options, *, snaps
         result = {'performed': False, 'satisfied': after['free_bytes'] >= target, 'before': snapshot, 'after': after, 'target_free_bytes': target, 'reason': 'pair-reclaim-allocation-error'}
     result['requested'] = True
     return result
+
+def _retry_value_release(module, x, target, options):
+    """Last chance before falling back to repeated per-chunk weight casts.
+
+    Wait only for this owner's stream when normal cache/VBAR reclaim failed.
+    The value allocation's nominal size is never added to the admission budget.
+    """
+    from .fp8_pages import ACTIVE
+    from .fp8_output_projection import UPCOMING_PAIR
+    pair = UPCOMING_PAIR.get()
+    session = ACTIVE.get()
+    if (session is None or pair is None or len(pair) != 4
+            or pair[2] is not module or pair[1] != x.device
+            or pair[3].pop('temporary_value_rows', None) != len(x)
+            or torch.cuda.current_device() != x.device.index
+            or torch.cuda.is_current_stream_capturing()):
+        return None
+    session.stats['temporary_value_rechecks'] += 1
+    torch.cuda.current_stream(x.device).synchronize()
+    snap = _runtime_memory_snapshot(x.device)
+    if snap['free_bytes'] < target:
+        result = request_cuda_headroom(
+            x.device, options, reason='mlp-after-temporary-value',
+            snapshot=snap, required_free_bytes=target, minimum_reclaimable_mib=0,
+            allow_vbar_release=False)
+        snap = result['after']
+    if snap['free_bytes'] >= target:
+        session.stats['temporary_value_pair_restored'] += 1
+    return snap['free_bytes']
+
 
 def _allocate_mlp_output(shape, dtype, device, options):
     return allocate_with_recovery(lambda: torch.empty(shape, dtype=dtype, device=device), device, options, required_bytes=math.prod(shape) * dtype.itemsize, reason='mlp-output-allocation')
@@ -213,20 +256,45 @@ def _is_weight_pair_resource_error(exc):
 @contextmanager
 def _prepare_mlp_weight_pair(module, x, transformer_options):
     """Prepare and pin fc1/fc2 once for all chunks in this MLP invocation."""
-    from comfy.ops import CastBiasWeightContext
-    from .cast_failure_cleanup import dense_cast_weight
+    from .lora_precision import prepare
     if not all((hasattr(linear, '_forward') for linear in (module.fc1, module.fc2))):
         raise _WeightPairUnsupported('H3 MLP weight-pair reuse requires ComfyUI Linear._forward.')
     if any((getattr(linear, 'pre_quant_scale', None) is not None for linear in (module.fc1, module.fc2))):
         raise _WeightPairUnsupported('H3 MLP weight-pair reuse does not accept pre_quant_scale.')
-    kwargs = {'input': None, 'dtype': torch.float16, 'device': x.device, 'bias_dtype': torch.float16, 'offloadable': True, 'compute_dtype': torch.float16, 'want_requant': False}
     with owned_casts((module.fc1, module.fc2), x.device, transformer_options), ExitStack() as stack:
-        fc1_weight, fc1_bias = stack.enter_context(CastBiasWeightContext(module.fc1, **kwargs))
-        fc1_weight = dense_cast_weight(fc1_weight, torch.float16)
-        fc2_weight, fc2_bias = stack.enter_context(CastBiasWeightContext(module.fc2, **kwargs))
-        fc2_weight = dense_cast_weight(fc2_weight, torch.float16)
+        fc1_weight, fc1_bias = prepare(stack,module.fc1,x.device,torch.float16,transformer_options)
+        fc2_weight, fc2_bias = prepare(stack,module.fc2,x.device,torch.float16,transformer_options)
         weights = (fc1_weight, fc1_bias, fc2_weight, fc2_bias)
         yield (weights, sum((_tensor_nbytes(value) for value in weights)))
+
+# Keep the same final GEMM as the low-memory path. For these H3 dimensions
+# the SM70 cuBLAS 12.8.4 sweeps agree at 1, 2 and 4..11 groups of 640.
+# 3, 12 and 13 groups change at least one of the two reductions.
+_REPLAY_UNIT = 640
+
+def _replay_rows(rows):
+    if rows < _REPLAY_UNIT:
+        return rows
+    groups = min(11, rows // _REPLAY_UNIT)
+    return (2 if groups == 3 else groups) * _REPLAY_UNIT
+
+def _replay_pair(x, pair, options):
+    # Empirical launch profile. Do not change process-wide math flags or
+    # pin future calls to today's free memory. An unpaired retry must not
+    # pay for extra weight preparations.
+    up, up_bias, down, down_bias = pair
+    return (sys.platform == 'win32' and torch.__version__ == '2.8.0+cu128'
+            and weight_profile_from_options(options) in (FP8_E4M3_PROFILE, *grouped_mlp.GROUPED)
+            and down is not None
+            and not torch.is_grad_enabled() and x.dtype == torch.float32
+            and x.shape[1] == 5376 and up_bias is None and down_bias is None
+            and up.shape == (28672, 5376) and down.shape == (5376, 14336)
+            and up.dtype == down.dtype == torch.float16
+            and up.device == down.device == x.device
+            and up.is_contiguous() and down.is_contiguous()
+            and torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+            and not torch.backends.cuda.matmul.allow_fp16_accumulation
+            and torch.cuda.get_device_capability(x.device) == (7, 0))
 
 def _balanced_chunk_tokens(tokens, target, alignment=256, minimum=640):
     """Choose the largest balanced chunk that stays inside a live limit."""
@@ -236,16 +304,16 @@ def _balanced_chunk_tokens(tokens, target, alignment=256, minimum=640):
     minimum = max(1, int(minimum))
     if tokens <= target:
         return tokens
-    chunks = max(2, math.ceil(tokens / target))
-    while chunks <= tokens:
-        rows = math.ceil(tokens / chunks)
-        aligned = math.ceil(rows / alignment) * alignment
-        if aligned <= target:
-            return max(minimum, aligned)
-        chunks += 1
-    return minimum
+    if target <= minimum or target < alignment:
+        return minimum
+    # First feasible count after rounding the limit down to a whole
+    # alignment. Same partition as searching successive chunk counts.
+    limit = target // alignment * alignment
+    chunks = (tokens + limit - 1) // limit
+    span = chunks * alignment
+    return max(minimum, ((tokens + span - 1) // span) * alignment)
 
-def _select_chunk_tokens(tokens, x, module, experimental_fp16=False, native_headroom_policy=False, runtime_memory=None, compact_full=False):
+def _select_chunk_tokens(tokens, x, module, experimental_fp16=False, native_headroom_policy=False, runtime_memory=None, compact_full=False, *, windows=None, options=None):
     """Budget an H3 MLP call before the quantized fc1 allocation occurs."""
     device = x.device
     if device.type != 'cuda':
@@ -268,16 +336,44 @@ def _select_chunk_tokens(tokens, x, module, experimental_fp16=False, native_head
     bytes_per_token = chunk_scratch_bytes_per_token + fc2_width * 4
     safety_bytes = max(int(total_bytes * 0.1), 1536 * mib)
     transfer_reserve_bytes = max(512 * mib, int(total_bytes * 0.04))
-    reserve_bytes = safety_bytes + transfer_reserve_bytes
     allocator_effective_bytes = free_bytes + reusable_cache_bytes
-    activation_usable_bytes = reusable_cache_bytes + max(0, free_bytes - reserve_bytes)
-    chunk_usable_bytes = max(0, activation_usable_bytes - persistent_output_bytes)
-    budget_tokens = max(1, int(chunk_usable_bytes // max(1, chunk_scratch_bytes_per_token)))
+    profile = weight_profile_from_options(options) if windows is not None and options is not None else None
+    windowed = (windows is not None and profile in WINDOWED_VIDEO_PROFILES
+                and native_headroom_policy and experimental_fp16 and not compact_full
+                and options.get(SCALED_FP16_SWIGLU_KEY, False)
+                and x.dtype == torch.float32 and x.ndim == 2 and x.size(1) == fc2_width
+                and tokens >= grouped_mlp.MIN_WINDOW_ROWS and fc1_width > 0)
+    pair_reserve = 0
+    if windowed:
+        from .fp8_residual import WindowBudget
+        pair_reserve = (_mlp_weight_pair_driver_target_bytes(module, options)
+                        if profile == FP8_E4M3_PROFILE else grouped_mlp.target(module, profile))
+        # The safety allowance already covers weight preparation. Never
+        # count the same workspace twice or spend idle allocator pages.
+        reserve_bytes = max(safety_bytes, pair_reserve) + transfer_reserve_bytes
+        activation_usable_bytes = max(0, free_bytes - reserve_bytes)
+        windows.budget = WindowBudget(
+            activation_usable_bytes, fc2_width, fc1_width,
+            keep_swiglu=profile == FP8_E4M3_PROFILE,
+            indexed=any(torch.is_tensor(r) and r.ndim for _, _, r in windows.segments))
+        windows.progressive = True
+        budget_tokens = windows.budget.tile_limit()
+        # FC2 writes into the disposable normalized window, not a full
+        # output. The window itself is included in the phase maximum.
+        persistent_output_bytes = 0
+        chunk_scratch_bytes_per_token = windows.budget.project + windows.budget.scratch
+    else:
+        reserve_bytes = safety_bytes + transfer_reserve_bytes
+        activation_usable_bytes = reusable_cache_bytes + max(0, free_bytes - reserve_bytes)
+        chunk_usable_bytes = max(0, activation_usable_bytes - persistent_output_bytes)
+        budget_tokens = max(1, int(chunk_usable_bytes // max(1, chunk_scratch_bytes_per_token)))
     reference_bytes = 16 * 1024 ** 3
     hard_full_limit = int(32768 * total_bytes / reference_bytes)
     hard_full_limit = max(8192, min(65536, hard_full_limit))
     hard_full_limit = hard_full_limit // 1024 * 1024
     maximum = min(tokens, hard_full_limit)
+    if windowed:
+        maximum = min(maximum, _NATIVE_CHUNK_CAP)
     target = min(maximum, budget_tokens)
     minimum = 640 if experimental_fp16 else 512
     if target >= tokens and tokens <= hard_full_limit:
@@ -291,6 +387,12 @@ def _select_chunk_tokens(tokens, x, module, experimental_fp16=False, native_head
         selected = next((value for value in candidates if value <= target), minimum)
         reason = 'measured_full_limit' if tokens > hard_full_limit else 'runtime_memory_budget'
     details = {'driver_free_mib': free_bytes / mib, 'reusable_cache_mib': reusable_cache_bytes / mib, 'credited_cache_mib': credited_cache_bytes / mib, 'cache_credit_allowed': cache_credit_allowed, 'effective_mib': effective_bytes / mib, 'allocator_effective_mib': allocator_effective_bytes / mib, 'activation_usable_mib': activation_usable_bytes / mib, 'safety_mib': safety_bytes / mib, 'transfer_reserve_mib': transfer_reserve_bytes / mib, 'estimated_full_mib': tokens * bytes_per_token / mib, 'persistent_output_mib': persistent_output_bytes / mib, 'chunk_scratch_mib_per_token': chunk_scratch_bytes_per_token / mib, 'budget_tokens': budget_tokens, 'hard_full_limit': hard_full_limit, 'selection_cap': hard_full_limit}
+    if windowed:
+        rows = min(tokens, windows.planned_rows(selected))
+        details.update(pair_reserve_mib=pair_reserve / mib, selection_cap=maximum,
+                       planned_window_rows=rows, planned_peak_mib=windows.budget.peak(rows, selected) / mib,
+                       minimum_requires_recovery=budget_tokens < minimum)
+        reason = 'window_minimum_probe' if budget_tokens < minimum else 'window_budget'
     if compact_full and selected < tokens:
         details['fallback_chunk_tokens'] = selected
         return (tokens, 'compact_activation_full', details)
@@ -316,8 +418,19 @@ def _compact_full_fits(x, module, memory, baseline_rows=0):
     # cache. A fixed tile already requires its own working set. Budget the
     # extra rows above that baseline, retaining driver room and an OOM retry.
     reserve = min(128 * mib, extra) if baseline_rows else 128 * mib
-    return (peak <= min(memory['total_bytes'] // 32, 512 * mib)
-            and memory['free_bytes'] >= extra + reserve)
+    if peak > min(memory['total_bytes'] // 32, 512 * mib):
+        return False
+    if memory['free_bytes'] >= extra + reserve:
+        return True
+    # A short W4 tail can be smaller than the allocator's granularity.
+    # Try one bounded whole GEMM inside the current graph. The caller
+    # already has a pressure cap and a transaction-safe 4096-row fallback.
+    if (baseline_rows > 0 and 0 < extra <= 16 * mib
+            and getattr(x, 'is_cuda', False) and getattr(x, 'device', None) is not None
+            and getattr(module.fc1, 'quant_format', None) == 'asym_w4a8_int8'):
+        from .graph_capacity import active_primary_graph
+        return active_primary_graph(x.device) is not None
+    return False
 
 def _mlp_step_key(transformer_options, block_index):
     """Return one stable key for every block in a denoising step."""
@@ -339,16 +452,16 @@ def _trim_if_needed(device, transformer_options, runtime_memory=None):
     if runtime_memory is None:
         runtime_memory = _runtime_memory_snapshot(device)
     result = request_cuda_headroom(device, transformer_options, reason='mlp-soft-floor', required_free_bytes=None, snapshot=runtime_memory, honor_cooldown=True, soft_free_floor_mib=configured_threshold)
-    return bool(result['performed'])
+    return result['after'] if result['performed'] else None
 
 def _make_forward(original_forward, block_index, transformer_options, expected_dynamic_vbar_controller=None):
     """Chunk the leading token dimension without retaining chunk outputs."""
 
-    def chunked_forward(self, x):
+    def chunked_forward(self, x, *, residual_windows=None):
         runtime_memory = _runtime_memory_snapshot(x.device) if x.device.type == 'cuda' else None
-        pre_trimmed = _trim_if_needed(x.device, transformer_options, runtime_memory=runtime_memory)
-        if pre_trimmed:
-            runtime_memory = _runtime_memory_snapshot(x.device)
+        # The allocator already measured the post-trim state. No CUDA
+        # operation intervenes before the budget reads this snapshot.
+        runtime_memory = _trim_if_needed(x.device, transformer_options, runtime_memory=runtime_memory) or runtime_memory
         controller = transformer_options.get(CONTROLLER_KEY)
         if expected_dynamic_vbar_controller is not None:
             if controller is not expected_dynamic_vbar_controller:
@@ -356,7 +469,7 @@ def _make_forward(original_forward, block_index, transformer_options, expected_d
         adaptive = bool(transformer_options.get(ADAPTIVE_KEY, False))
         full_tokens = int(x.shape[0]) if x.ndim else 0
         fixed_rows = max(0, int(transformer_options.get(OPTION_KEY, 0)))
-        compact_full = ((adaptive or transformer_options.get(BOUNDED_FULL_KEY, False))
+        compact_full = (residual_windows is None and (adaptive or transformer_options.get(BOUNDED_FULL_KEY, False))
                         and x.is_cuda and x.ndim == 2 and 640 < full_tokens <= _NATIVE_CHUNK_CAP
                         and not torch.is_grad_enabled() and not INSIDE_TILED_BLOCK.get()
                         and transformer_options.get(SCALED_FP16_SWIGLU_KEY, False)
@@ -367,7 +480,12 @@ def _make_forward(original_forward, block_index, transformer_options, expected_d
             experimental_fp16 = bool(transformer_options.get(EXPERIMENTAL_FP16_KEY, False))
             scaled_fp16_swiglu = bool(transformer_options.get(SCALED_FP16_SWIGLU_KEY, False))
             selection_key = (x.device.type, x.device.index, int(x.shape[0]), experimental_fp16, scaled_fp16_swiglu)
-            selected, reason, details = _select_chunk_tokens(full_tokens, x, self, experimental_fp16, native_headroom_policy=controller is not None, runtime_memory=runtime_memory, compact_full=compact_full)
+            selected, reason, details = _select_chunk_tokens(
+                full_tokens, x, self, experimental_fp16, native_headroom_policy=controller is not None,
+                runtime_memory=runtime_memory, compact_full=compact_full,
+                windows=residual_windows, options=transformer_options)
+            if 'planned_window_rows' in details:
+                selection_key += ('residual_window', weight_profile_from_options(transformer_options))
             selected = _pressure_limit(transformer_options, x.device, int(x.shape[0]), selected)
             if controller is not None and selected > _NATIVE_CHUNK_CAP:
                 selected = _balanced_chunk_tokens(int(x.shape[0]), _NATIVE_CHUNK_CAP, alignment=256, minimum=640)
@@ -428,24 +546,68 @@ def _make_forward(original_forward, block_index, transformer_options, expected_d
                 selections[selection_key] = chunk_tokens
                 step_freezes[selection_key]['chunk_tokens'] = chunk_tokens
         if chunk_tokens == 0 or x.ndim != 2 or x.shape[0] <= chunk_tokens:
+            if residual_windows is not None:
+                return residual_windows.apply(x, full_tokens, lambda h: _call_mlp(
+                    self, original_forward, h, transformer_options, block_index))
             return _call_mlp(self, original_forward, x, transformer_options, block_index)
         tokens = int(x.shape[0])
         chunks = math.ceil(tokens / chunk_tokens)
 
-        def execute_chunks(prepared_weights=None):
-            from .runtime_memory import _runtime_state
-            native_chunk_path = bool(prepared_weights is not None and transformer_options.get(SCALED_FP16_SWIGLU_KEY, False) and x.is_cuda and (x.dtype in (torch.float16, torch.float32)) and mlp_native.available_for(x.device))
+        def run_chunks(prepared_weights, chunk_tokens):
+            window_native = (residual_windows is not None
+                             and weight_profile_from_options(transformer_options) in grouped_mlp.GROUPED
+                             and grouped_mlp.supports(self, weight_profile_from_options(transformer_options)))
+            native_chunk_path = bool((prepared_weights is not None or window_native) and transformer_options.get(SCALED_FP16_SWIGLU_KEY, False) and x.is_cuda and (x.dtype in (torch.float16, torch.float32)) and mlp_native.available_for(x.device))
+            replay = (native_chunk_path and prepared_weights is not None and adaptive
+                      and _REPLAY_UNIT < chunk_tokens <= _NATIVE_CHUNK_CAP
+                      and _replay_pair(x, prepared_weights, transformer_options))
             output = None
             swiglu_scratch = None
             if native_chunk_path:
                 fc1_width = int(getattr(self.fc1, 'out_features', x.shape[-1] * 2))
                 fc2_width = int(getattr(self.fc2, 'out_features', x.shape[-1]))
-                output = _allocate_mlp_output((tokens, fc2_width), torch.float32, x.device, transformer_options)
-                swiglu_scratch = torch.empty((min(tokens, chunk_tokens), fc1_width // 2), dtype=torch.float16, device=x.device)
+                if residual_windows is None:
+                    output = _allocate_mlp_output((tokens, fc2_width), torch.float32, x.device, transformer_options)
+                scratch_rows = _replay_rows(chunk_tokens) if replay else chunk_tokens
+                if weight_profile_from_options(transformer_options) not in grouped_mlp.GROUPED:
+                    swiglu_scratch = torch.empty((min(tokens, scratch_rows), fc1_width // 2), dtype=torch.float16, device=x.device)
+            if residual_windows is not None:
+                def project(h, fused=None):
+                    start = 0
+                    while start < len(h):
+                        limit = _pressure_limit(transformer_options, x.device, tokens, chunk_tokens)
+                        rows = min(limit, len(h) - start)
+                        if replay:
+                            rows = _replay_rows(rows)
+                        dest = h[start:start+rows]
+                        source = fused.input(dest, start) if fused is not None else dest
+                        # FC1 consumes the normalized rows before the FP32
+                        # result store reuses that same, disposable storage.
+                        part = _call_mlp_chunk(
+                            self, original_forward, source, transformer_options, block_index,
+                            sequence_tokens=tokens, prepared_weights=prepared_weights,
+                            native_swiglu_out=swiglu_scratch[:rows] if swiglu_scratch is not None else None,
+                            native_result_output=dest if native_chunk_path else None,
+                            **({'window_store': (fused, start)} if fused is not None else {}))
+                        if part.data_ptr() != dest.data_ptr():
+                            if fused is not None:
+                                raise io_native.RetryWindow
+                            dest.copy_(part)
+                        del part, source, dest
+                        start += rows
+                    return h
+                if native_chunk_path and transformer_options.get(EXPERIMENTAL_FP16_KEY, False):
+                    if replay:
+                        return residual_windows.apply(x, chunk_tokens, project, try_fusion=True,
+                                                      row_alignment=_REPLAY_UNIT, tile_rows=scratch_rows)
+                    return residual_windows.apply(x, chunk_tokens, project, try_fusion=True)
+                return residual_windows.apply(x, chunk_tokens, project)
             chunk_start = 0
             while chunk_start < tokens:
                 current_limit = _pressure_limit(transformer_options, x.device, tokens, chunk_tokens)
                 rows = min(current_limit, tokens - chunk_start)
+                if replay:
+                    rows = _replay_rows(rows)
                 part = _call_mlp_chunk(self, original_forward, x[chunk_start:chunk_start + rows], transformer_options, block_index, sequence_tokens=tokens, prepared_weights=prepared_weights, native_swiglu_out=swiglu_scratch[:rows] if swiglu_scratch is not None else None, native_result_output=output, native_result_element_offset=chunk_start * output.shape[1] if output is not None else 0)
                 if output is None:
                     output = _allocate_mlp_output((tokens,) + tuple(part.shape[1:]), part.dtype, part.device, transformer_options)
@@ -455,11 +617,90 @@ def _make_forward(original_forward, block_index, transformer_options, expected_d
                 del part
                 chunk_start += rows
             return output
+
+        def execute_chunks(prepared_weights=None):
+            # The caller owns the weight pair across every attempt. Only
+            # discard the tile scratch and the current uncommitted window.
+            nonlocal chunk_tokens
+            if 'planned_window_rows' in details:
+                # A small pre-cast budget can mean the weight pair is
+                # already resident. Only after successful acquisition may
+                # a live driver reading replace this conservative estimate.
+                # Keep the GEMM selection and the Norm2 reserve unchanged.
+                budget = residual_windows.budget
+                budget.available = budget.initial_available
+                if (prepared_weights is not None and prepared_weights[2] is not None
+                        and details['minimum_requires_recovery']):
+                    free, total = torch.cuda.mem_get_info(x.device)
+                    budget.available = max(0, free - max(512 << 20, int(total * .04)))
+                if prepared_weights is None and residual_windows.active_rows is not None:
+                    # Losing replay alignment on a plain-cast fallback cannot
+                    # justify a larger window than the last attempted one.
+                    old = residual_windows.active_rows
+                    residual_windows.window_cap = min(old, residual_windows.window_cap or old)
+                if residual_windows.window_cap is not None and chunk_tokens > residual_windows.window_cap:
+                    chunk_tokens = residual_windows.window_cap
+                    selections[selection_key] = chunk_tokens
+                    step_freezes[selection_key]['chunk_tokens'] = chunk_tokens
+                    upgrade_state.update(candidate=None, stable_calls=0)
+            while True:
+                try:
+                    return run_chunks(prepared_weights, chunk_tokens)
+                except torch.cuda.OutOfMemoryError as exc:
+                    if ('planned_window_rows' not in details or residual_windows.committing
+                            or chunk_tokens <= _REPLAY_UNIT or residual_windows.cursor >= tokens):
+                        raise
+                    import traceback
+                    traceback.clear_frames(exc.__traceback__)
+                    free, total = torch.cuda.mem_get_info(x.device)
+                    if free <= max(512 << 20, int(total * .04)):
+                        raise
+                    # A retry must never enlarge the outer window, including
+                    # when we fall back from a replayable pair to plain casts.
+                    prior = residual_windows.active_rows or residual_windows.planned_rows(chunk_tokens)
+                    cap = residual_windows.window_cap
+                    residual_windows.window_cap = min(prior, cap) if cap is not None else prior
+                    smaller = max(_REPLAY_UNIT, (chunk_tokens // 2 // _REPLAY_UNIT) * _REPLAY_UNIT)
+                    chunk_tokens = min(smaller, residual_windows.window_cap)
+                    selections[selection_key] = chunk_tokens
+                    step_freezes[selection_key]['chunk_tokens'] = chunk_tokens
+                    upgrade_state.update(candidate=None, stable_calls=0)
+                    from .fp8_pages import ACTIVE
+                    session = ACTIVE.get()
+                    if session is not None:
+                        session.stats['mlp_tile_reductions'] += 1
+
         if torch.is_grad_enabled() and x.requires_grad:
             result = torch.cat([_call_mlp(self, original_forward, part, transformer_options, block_index) for part in x.split(chunk_tokens, dim=0)], dim=0)
         else:
             pair_eligible = bool(chunks > 1 and x.is_cuda and transformer_options.get(EXPERIMENTAL_FP16_KEY, False) and (transformer_options.get(CONTROLLER_KEY) is not None))
-            if pair_eligible:
+            if pair_eligible and weight_profile_from_options(transformer_options) in grouped_mlp.GROUPED:
+                if runtime_memory is None:
+                    runtime_memory = _runtime_memory_snapshot(x.device)
+                choice = grouped_mlp.choose(self, x, transformer_options, runtime_memory,
+                                            chunk_tokens, residual_windows)
+                if choice != 'ordinary':
+                    prepare_pair = grouped_mlp.prepare_up if choice == 'up' else _prepare_mlp_weight_pair
+                    try:
+                        with prepare_pair(self, x, transformer_options) as (prepared_weights, _):
+                            result = execute_chunks(prepared_weights)
+                            if choice == 'pair' and residual_windows is not None:
+                                residual_windows.used_pair=(id(self),x.device,len(x),chunk_tokens)
+                    except (_WeightPairUnsupported, torch.cuda.OutOfMemoryError):
+                        if getattr(residual_windows, 'committing', False):
+                            raise
+                        choice = 'ordinary'
+                    except Exception as exc:
+                        if getattr(residual_windows, 'committing', False) or not _is_weight_pair_resource_error(exc):
+                            raise
+                        choice = 'ordinary'
+                    finally:
+                        prepared_weights = None
+                if choice == 'ordinary':
+                    # ResidualWindows commits only successful windows. On
+                    # allocation failure it resumes at the first untouched row.
+                    result = execute_chunks()
+            elif pair_eligible:
                 driver_free_before_mib = details.get('driver_free_mib')
                 if driver_free_before_mib is None:
                     if runtime_memory is None:
@@ -471,9 +712,15 @@ def _make_forward(original_forward, block_index, transformer_options, expected_d
                     headroom_snapshot = runtime_memory
                     if headroom_snapshot is None:
                         headroom_snapshot = _runtime_memory_snapshot(x.device)
-                    headroom = _request_fp8_mlp_pair_headroom(self, x.device, transformer_options, snapshot=headroom_snapshot)
+                    headroom = _request_fp8_mlp_pair_headroom(
+                        self, x.device, transformer_options, snapshot=headroom_snapshot,
+                        partial_trim=getattr(residual_windows, 'progressive', False))
                     after = headroom.get('after') or headroom_snapshot
                     driver_free_before_mib = int(after['free_bytes']) / 1024 ** 2
+                    if driver_free_before_mib < pair_target_mib and residual_windows is not None:
+                        measured = _retry_value_release(self, x, pair_target_bytes, transformer_options)
+                        if measured is not None:
+                            driver_free_before_mib = int(measured) / 1024 ** 2
                 if driver_free_before_mib < pair_target_mib:
                     from .runtime_memory import _runtime_state
                     result = execute_chunks()
@@ -485,7 +732,7 @@ def _make_forward(original_forward, block_index, transformer_options, expected_d
                     except _WeightPairUnsupported as exc:
                         fallback_exc = type(exc).__name__
                     except Exception as exc:
-                        if not _is_weight_pair_resource_error(exc):
+                        if getattr(residual_windows, 'committing', False) or not _is_weight_pair_resource_error(exc):
                             raise
                         fallback_exc = type(exc).__name__
                     if fallback_exc is not None:

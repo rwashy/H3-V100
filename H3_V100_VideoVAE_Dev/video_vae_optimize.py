@@ -25,7 +25,7 @@ def _kernel_for(device):
             kernel.compile()
         return cupy, kernel
     except Exception as exc:
-        LOG.warning("H3 video VAE fusion unavailable on %s, using native RMSNorm/RoPE: %s", device, exc)
+        LOG.warning("H3 video VAE fusion unavailable on %s, using native RMSNorm/RoPE: %s", device, type(exc).__name__)
         return None
 
 

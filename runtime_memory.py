@@ -8,6 +8,7 @@ uncoordinated ``empty_cache`` heuristics.
 """
 from __future__ import annotations
 import logging
+import threading
 from dataclasses import dataclass
 import torch
 from .native_dynamic_vbar import CONTROLLER_KEY
@@ -35,10 +36,34 @@ def memory_snapshot(device):
     reserved_bytes = int(torch.cuda.memory_reserved(device))
     return {'free_bytes': int(free_bytes), 'total_bytes': int(total_bytes), 'allocated_bytes': allocated_bytes, 'reserved_bytes': reserved_bytes, 'reclaimable_bytes': max(0, reserved_bytes - allocated_bytes)}
 
+def route_reserver(device, transformer_options):
+    """Bind SOL reclaim to the primary device and its current allocation owner."""
+    controller = transformer_options.get(CONTROLLER_KEY)
+    if controller is None:
+        return None
+    owner = threading.get_ident()
+    # A lazy single-device stream must not retain activation tensors in options.
+    options = {CONTROLLER_KEY: controller, POLICY_KEY: transformer_options.get(POLICY_KEY),
+               RUNTIME_KEY: _runtime_state(transformer_options)}
+
+    def reserve(required_bytes):
+        if threading.get_ident() != owner:
+            return False
+        snapshot = memory_snapshot(device)
+        deficit = required_bytes - snapshot['free_bytes'] - snapshot['reclaimable_bytes']
+        if deficit > 0 and deficit > controller.loaded_size(device):
+            return False
+        result = request_cuda_headroom(
+            device, options, reason='weighted-sol-route', required_free_bytes=required_bytes,
+            snapshot=snapshot, minimum_reclaimable_mib=0, allow_vbar_release=True)
+        return result['satisfied']
+
+    return reserve
+
 def _runtime_state(transformer_options):
     return transformer_options.setdefault(RUNTIME_KEY, {'cooldown_remaining': 0})
 
-def _request_cuda_headroom_impl(device, transformer_options, *, reason, required_free_bytes=None, snapshot=None, honor_cooldown=True, minimum_reclaimable_mib=None, soft_free_floor_mib=None, demand_bypass_cooldown=True, allow_vbar_release=False):
+def _request_cuda_headroom_impl(device, transformer_options, *, reason, required_free_bytes=None, snapshot=None, honor_cooldown=True, minimum_reclaimable_mib=None, soft_free_floor_mib=None, demand_bypass_cooldown=True, allow_vbar_release=False, preserve_overlap=False):
     """Release inactive allocator blocks only when a known demand needs them.
 
     ``required_free_bytes`` is the complete driver-visible budget needed by the
@@ -61,6 +86,12 @@ def _request_cuda_headroom_impl(device, transformer_options, *, reason, required
     else:
         soft_floor_mib = policy.soft_free_floor_mib if soft_free_floor_mib is None else max(0, int(soft_free_floor_mib))
         target_free_bytes = max(int(soft_floor_mib * MIB), int(total_bytes * 0.125))
+    # Optional projection probes may reclaim idle pages, never a live
+    # QKV relay. Mandatory workspace calls keep their original priority.
+    if demand_request and not preserve_overlap and int(before['free_bytes']) < target_free_bytes:
+        from .fp8_overlap import release
+        if release(device):
+            before = memory_snapshot(device)
     if int(before['free_bytes']) >= target_free_bytes:
         state['cooldown_remaining'] = max(0, int(state['cooldown_remaining']) - 1)
         return {'performed': False, 'reason': 'enough-driver-free', 'before': before, 'after': before, 'target_free_bytes': target_free_bytes}
@@ -109,7 +140,9 @@ def runtime_memory_outer_sample_wrapper(executor, *args, **kwargs):
     options[RUNTIME_KEY] = {'cooldown_remaining': 0}
     options.pop('v100_h3_mlp_step_freezes', None)
     options['v100_h3_mlp_step_epoch'] = 0
-    return executor(*args, **kwargs)
+    from .fp8_pages import scope
+    with scope():
+        return executor(*args, **kwargs)
 
 def patch_model_for_runtime_memory_lifecycle(model):
     import comfy.patcher_extension
