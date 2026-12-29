@@ -1,11 +1,32 @@
 """Sampler-local, expendable secondary QKV tails. No change to head admission."""
 import torch
+from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
+from types import SimpleNamespace
 from .fp8_pages import ACTIVE, _identity
-from .weight_profile import FP8_E4M3_PROFILE
+from .weight_profile import FP8_E4M3_PROFILE, INT8_CONVROT_PROFILE
 from . import fp8_peer
 
 MiB=1<<20
 HEAD_BYTES=3*128*5376*2
+_INT8 = ContextVar('h3_int8_qkv_shards', default=None)
+
+@contextmanager
+def int8_scope():
+    # Separate from both FP8 page ownership and the one-forward INT8 pipe.
+    state = SimpleNamespace(shards=None, stats=Counter())
+    token = _INT8.set(state)
+    try:
+        yield state
+    finally:
+        _INT8.reset(token)
+        if state.shards is not None:
+            state.shards.clear(True)
+            state.shards = None
+
+def _state():
+    return _INT8.get() or ACTIVE.get()
 
 def _workspace_guard(total):
     return max(1024*MiB,total//16)
@@ -17,6 +38,20 @@ def capacity(total, free, reserve, current):
 
 def identity(layer):
     patch=getattr(layer,'weight_lowvram_function',None)
+    return _patch_identity(patch)
+
+def _int8_key(layer):
+    from .grouped_cast import compatible_functions
+    if not compatible_functions(layer) or getattr(layer,'bias_function',None):
+        return None
+    chain = getattr(layer,'weight_function',None)
+    if not chain:
+        return identity(layer)
+    # Postcast LoRA lives in a wrapper, not in weight_lowvram_function.
+    # Include every factor in order as well as checking actual merged bits.
+    return _patch_identity(chain[0].patch)
+
+def _patch_identity(patch):
     if patch is None:return (None,)
     entries=patch.patches[patch.key]
     keys=[]
@@ -36,6 +71,8 @@ class Cache:
         self.entries={}
         self.storage={}
         self.used=self.floor=0
+        self.resume_at=0
+        self.last_step=False
 
     def owner(self,f,*args):
         if self.executor is None:return f(*args)
@@ -67,10 +104,20 @@ class Cache:
             if size<=limit:break
         self.stats['shard_evicted']+=len(keys)
         self.drop(keys,True)
+        # Wait for a sustained margin before refilling a shrinking set.
+        self.resume_at=max(self.resume_at,self.used+max(HEAD_BYTES*56,512*MiB))
 
 def guard(acquiring=False):
-    state=ACTIVE.get()
+    state=_state()
     cache=getattr(state,'shards',None)
+    from ..attention import qkv_pipeline
+    tab=getattr(qkv_pipeline._session(),'rope_table',None)
+    if tab is not None and tab.large:
+        free,total=torch.cuda.mem_get_info(tab.device)
+        if free<max(total//10,1024*MiB):
+            if cache is not None and cache.used:cache.trim(0)
+            if torch.cuda.mem_get_info(tab.device)[0]<max(total//10,1024*MiB):
+                qkv_pipeline.release_table()
     if cache is not None and cache.used:
         free,total=torch.cuda.mem_get_info(cache.device)
         # Between graph layers the allocator may still hold QKV. Defer the
@@ -82,12 +129,16 @@ def guard(acquiring=False):
             cache.trim(capacity(total,free,cache.floor,cache.used))
 
 def release():
-    cache=getattr(ACTIVE.get(),'shards',None)
+    cache=getattr(_state(),'shards',None)
     if cache is not None:cache.clear(True)
+    from ..attention.qkv_pipeline import release_table
+    release_table()
 
 def release_for_workspace(shortfall=0,total=0):
-    cache=getattr(ACTIVE.get(),'shards',None)
-    if cache is None or not cache.used:return False
+    cache=getattr(_state(),'shards',None)
+    if cache is None or not cache.used:
+        from ..attention.qkv_pipeline import release_table
+        return release_table()
     cache.stats['shard_workspace_pressure']+=1
     # Pay the same reserve the next request will require, without assuming
     # input staging can be reused. Risk an extra check only when we expect
@@ -109,14 +160,53 @@ def remaining(plan,total,qkv_bytes,input_bytes):
     paid=qkv_bytes+min(input_bytes,extra-256*MiB)
     return plan.secondary_reserve_bytes+max(0,plan.secondary_required_bytes-paid)
 
+def _last_interval(options,sigmas):
+    # Inspect once at the start of a forward. Unknown schedules keep the
+    # previous policy. No step counters inferred from the number of calls.
+    actual=options.get('sigmas')
+    if (not isinstance(actual,torch.Tensor) or actual.numel()!=1
+            or not isinstance(sigmas,torch.Tensor) or sigmas.ndim!=1 or len(sigmas)<3):
+        return False
+    from ..core.sampling_schedule import sample_sigma_boundaries
+    boundaries=sample_sigma_boundaries(sigmas)
+    return bool(boundaries and float(actual.detach().float().item())==boundaries[-2])
+
+def _admit_fill(cache,options,sigmas,heads,plan,total,limit):
+    if options.get('v100_h3_block_index')==0:
+        cache.last_step=_last_interval(options,sigmas)
+    if cache.last_step:
+        cache.stats['shard_last_read_only']+=1
+        return False
+    if cache.resume_at:
+        if limit<cache.resume_at:
+            cache.stats['shard_cooldown']+=1
+            return False
+        cache.resume_at=0
+    if getattr(sigmas,'ndim',0)==1 and len(sigmas)==3:
+        # At most one reuse under Euler. A transfer must survive a full
+        # block sweep, not just the current pipelined allocation. The
+        # ordinary workspace limit still has absolute priority.
+        from .weight_profile import _BLOCK_COUNT
+        target=min(total*3//8,heads*HEAD_BYTES*_BLOCK_COUNT)
+        margin=getattr(plan,'secondary_margin_bytes',None)
+        if margin is not None and margin+cache.used<target+_workspace_guard(total):
+            cache.stats['shard_low_return']+=1
+            return False
+    return True
+
 def request(layer,weight,heads,device,options,plan,executor=None,workspace=(0,0)):
-    state=ACTIVE.get()
+    state=_state()
+    int8 = _INT8.get() is not None
     if (state is None or plan is None or not options.get('v100_h3_qkv_resident',True)
-            or options.get('v100_h3_weight_profile')!=FP8_E4M3_PROFILE
+            or options.get('v100_h3_weight_profile')!=(INT8_CONVROT_PROFILE if int8 else FP8_E4M3_PROFILE)
             or weight.shape!=(21504,5376) or weight.dtype!=torch.float16
             or not weight.is_contiguous() or not 0<heads<=56
             or not weight.is_cuda or torch.is_grad_enabled() or torch.cuda.is_current_stream_capturing()
             or torch.cuda.get_device_capability(weight.device)!=(7,0)):return None
+    if int8:
+        from .video_int8_decode import active
+        if not active() or getattr(layer,'quant_format',None)!='int8_tensorwise':
+            return None
     sigmas=options.get('sample_sigmas')
     if sigmas is not None and getattr(sigmas,'ndim',0)==1 and len(sigmas)<=2:
         state.stats['shard_one_step']+=1
@@ -134,18 +224,19 @@ def request(layer,weight,heads,device,options,plan,executor=None,workspace=(0,0)
     cache.trim(limit)
     old=cache.entries.get(layer)
     previous=0 if old is None else old[0]
-    room=cache.used+(heads-previous)*HEAD_BYTES<=limit
+    allow=_admit_fill(cache,options,sigmas,heads,plan,total,limit)
+    room=allow and cache.used+(heads-previous)*HEAD_BYTES<=limit
     if not room and not previous:
-        stats['shard_no_room']+=1
+        if allow:stats['shard_no_room']+=1
         return None
     try:
-        key=identity(layer)
+        key=_int8_key(layer) if int8 else identity(layer)
         if key is None or torch.cuda.mem_get_info(weight.device)[0]<64*MiB:return None
         # Recheck the actual merged FP16 bits every time, including inference
         # tensors without a version counter. One signature also spans re-splits.
         words=fp8_peer.signature(weight.view(torch.float32))
         if words is None:return None
-    except (AttributeError,TypeError,KeyError,ValueError,torch.cuda.OutOfMemoryError):
+    except (AttributeError,TypeError,KeyError,IndexError,ValueError,torch.cuda.OutOfMemoryError):
         stats['shard_unsupported']+=1
         return None
     stats['shard_check_bytes']+=words.nbytes
@@ -153,6 +244,7 @@ def request(layer,weight,heads,device,options,plan,executor=None,workspace=(0,0)
         stats['shard_invalid']+=1
         cache.drop([layer])
         previous=0
+        if not allow or cache.used+heads*HEAD_BYTES>limit:return None
     if not previous:
         stats['shard_miss']+=1
     else:

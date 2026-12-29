@@ -5,7 +5,7 @@ INT8_CONVROT_PROFILE = 'int8_convrot'
 FP8_E4M3_PROFILE = 'fp8_e4m3_scaled'
 W6A8_PROFILE = 'w6a8_convrot_g32'
 W4A8_IMAGE_PROFILE = 'w4a8_image_convrot_g16'
-WINDOWED_VIDEO_PROFILES = (FP8_E4M3_PROFILE, W6A8_PROFILE)
+WINDOWED_VIDEO_PROFILES = (FP8_E4M3_PROFILE, W6A8_PROFILE, INT8_CONVROT_PROFILE)
 _BLOCK_COUNT = 50
 _PROJECTIONS = (('attn', 'qkv_proj'), ('attn', 'out_proj'), ('mlp', 'fc1'), ('mlp', 'fc2'))
 
@@ -84,9 +84,15 @@ def qkv_native_reserve_bytes(options, *, extreme: bool) -> int:
 
     Actual cuda:0 probes of the installed FP8 E4M3 checkpoint measured about
     502 MiB driver growth for QKV->FP16.  Keep a 2x normal margin and a 3x
-    extreme margin.  INT8-ConvRot retains the previously validated floors.
+    extreme margin. INT8 only receives tile credit inside the validated decoder.
     """
     profile = weight_profile_from_options(options)
+    if profile == INT8_CONVROT_PROFILE:
+        from .video_int8_decode import active
+        if active():
+            # 110 MiB source, 221 MiB result, <=96 MiB scratch, plus cast,
+            # adapter and allocator slack. Keep more slack for long sequences.
+            return (2048 if extreme else 1280) * 1024 ** 2
     if profile == W6A8_PROFILE:
         from .video_w6_decode import active
         if active():
@@ -123,4 +129,10 @@ def dual_attention_decode_extra_bytes(profile, *, heads=56, head_dim=128, hidden
     if min(heads, head_dim, hidden) <= 0:
         raise ValueError('Invalid dual attention geometry')
     qkv_elements = 3 * heads * head_dim * hidden
+    if (heads, head_dim, hidden) == (56, 128, 5376):
+        from .video_int8_decode import active
+        if active():
+            # Base plan pays source and FP16 destination. Allow a 96 MiB
+            # scratch tile plus metadata, matmul workspace and alignment.
+            return 192 * 1024 ** 2
     return 6 * qkv_elements + 256 * 256 * 4 + 3 * heads * head_dim * 4

@@ -14,6 +14,56 @@ def eligible_root(x):
         and x._base is None and not torch.is_grad_enabled())
 
 
+def _split_at(root):
+    """Avoid paying for a mostly empty power-of-two pinned host allocation."""
+    size=root.nbytes
+    if size<=2**30 or root.ndim!=2 or not root.is_contiguous():return 0
+    bucket=1<<(size-1).bit_length()
+    if size>bucket*3//4:return 0
+    row=root.stride(0)*root.element_size()
+    if not row:return 0
+    cut=(bucket//2//row//1024)*1024
+    if not cut or cut>=len(root):return 0
+    tail=1<<((len(root)-cut)*row-1).bit_length()
+    if tail>bucket//4:return 0
+    # A free full-size slot may already exist. Never add a second size
+    # class on top of a large idle pinned cache just to reduce padding.
+    try:
+        info=torch.cuda.memory.host_memory_stats()
+        if info['reserved_bytes.current']-info['allocated_bytes.current']>=bucket:return 0
+    except (KeyError,AttributeError,RuntimeError):
+        return 0
+    return cut
+
+
+class SplitBackup:
+    """Two contiguous row ranges, with one readiness event for both transfers."""
+    def __init__(self,root,cut):
+        self.cut=cut
+        self.left=torch.empty_like(root[:cut],device='cpu',pin_memory=True)
+        self.right=torch.empty_like(root[cut:],device='cpu',pin_memory=True)
+
+    def matches(self,root):
+        return all(t.is_pinned() and t.is_contiguous() and t.dtype==part.dtype and t.shape==part.shape
+                   for t,part in ((self.left,root[:self.cut]),(self.right,root[self.cut:])))
+
+    def is_pinned(self):
+        return True
+
+    def copy_(self,root,non_blocking):
+        self.left.copy_(root[:self.cut],non_blocking=non_blocking)
+        self.right.copy_(root[self.cut:],non_blocking=non_blocking)
+
+    def read(self,dest,start):
+        end=start+len(dest)
+        if start<self.cut:
+            n=min(end,self.cut)-start
+            dest[:n].copy_(self.left[start:start+n],non_blocking=dest.is_cuda)
+        if end>self.cut:
+            off=max(0,self.cut-start)
+            dest[off:].copy_(self.right[start+off-self.cut:end-self.cut],non_blocking=dest.is_cuda)
+
+
 class ResidualCheckpoint:
     def __init__(self,root,gate,segments,*,backup=None,pinned=True):
         if root.ndim!=2 or root.dtype!=torch.float32:raise ValueError('FP32 residual matrix required')
@@ -27,7 +77,10 @@ class ResidualCheckpoint:
         self.root=root;self.gate=gate;self.segments=tuple(segments)
         self.nbytes=root.numel()*root.element_size()
         if backup is None:
-            backup = torch.empty_like(root, device='cpu', pin_memory=root.is_cuda and pinned)
+            cut=_split_at(root) if root.is_cuda and pinned else 0
+            backup = SplitBackup(root,cut) if cut else torch.empty_like(root, device='cpu', pin_memory=root.is_cuda and pinned)
+        elif isinstance(backup,SplitBackup):
+            if not pinned or not backup.matches(root):raise ValueError('incompatible split backup')
         elif (backup.device.type != 'cpu' or backup.dtype != root.dtype or backup.shape != root.shape
               or not backup.is_contiguous() or backup.is_pinned() != pinned):
             raise ValueError('incompatible residual buffer')
@@ -54,8 +107,9 @@ class ResidualCheckpoint:
             raise RuntimeError('residual migration outside admission')
         if self.ready is not None:
             self.ready.synchronize()
-        ordinary = torch.empty_like(self.backup, device='cpu', pin_memory=False)
-        ordinary.copy_(self.backup)
+        ordinary = torch.empty_like(self.root, device='cpu', pin_memory=False)
+        if isinstance(self.backup,SplitBackup):self.backup.read(ordinary,0)
+        else:ordinary.copy_(self.backup)
         self.backup = ordinary
         self.pinned = False
 
@@ -76,7 +130,8 @@ class ResidualCheckpoint:
             if torch.is_tensor(row) and row.ndim>0:row=row[first-int(a):last-int(a)]
             local.append((first-int(start),last-int(start),row))
         view=self.root[int(start):stop]
-        view.copy_(self.backup[int(start):stop],non_blocking=self.pinned)
+        if isinstance(self.backup,SplitBackup):self.backup.read(view,int(start))
+        else:view.copy_(self.backup[int(start):stop],non_blocking=self.pinned)
         _mod_gate(view,self.gate,projected,local)
         self.cursor=stop
 
@@ -91,7 +146,8 @@ class ResidualCheckpoint:
 
     def restore(self):
         if self.ready is not None:self.ready.synchronize()
-        self.root.copy_(self.backup,non_blocking=self.pinned)
+        if isinstance(self.backup,SplitBackup):self.backup.read(self.root,0)
+        else:self.root.copy_(self.backup,non_blocking=self.pinned)
         self.cursor=0;self.mutated=False
 
     def close(self):

@@ -6,10 +6,10 @@ import torch
 from ..memory.cast_failure_cleanup import owned_casts
 from .grouped_cast import compatible_functions
 from ..memory.native_dynamic_vbar import CONTROLLER_KEY
-from .weight_profile import W4A8_IMAGE_PROFILE, W6A8_PROFILE, weight_profile_from_options
+from .weight_profile import INT8_CONVROT_PROFILE, W4A8_IMAGE_PROFILE, W6A8_PROFILE, weight_profile_from_options
 
 MIB = 1024 ** 2
-GROUPED = (W6A8_PROFILE, W4A8_IMAGE_PROFILE)
+GROUPED = (W6A8_PROFILE, W4A8_IMAGE_PROFILE, INT8_CONVROT_PROFILE)
 # Only window sequences exceeding the native short-call cap. Otherwise the
 # existing compact-full fallback and its pressure history remain authoritative.
 MIN_WINDOW_ROWS = 8449
@@ -17,6 +17,8 @@ MIN_WINDOW_ROWS = 8449
 
 def supports(mlp, profile):
     expected = 'w6a8_int8' if profile == W6A8_PROFILE else 'asym_w4a8_int8'
+    if profile == INT8_CONVROT_PROFILE:
+        expected = 'int8_tensorwise'
     for layer in (mlp.fc1, mlp.fc2):
         if (getattr(layer, 'quant_format', None) != expected
                 or not getattr(layer, 'comfy_force_cast_weights', False)
@@ -32,6 +34,11 @@ def supports(mlp, profile):
 
 def target(mlp, profile):
     count = sum(int(layer.in_features) * int(layer.out_features) for layer in (mlp.fc1, mlp.fc2))
+    if profile == INT8_CONVROT_PROFILE:
+        from .video_int8_decode import active
+        # Dense pair + source + bounded rotation + LoRA/allocator allowance.
+        # Leave room for the full eager rotation if the scope was declined.
+        return max(1024 * MIB, 3 * count + 352 * MIB) if active() else 2048 * MIB
     # Packed source, group scales, dense pair, 1024-row tile and driver margin.
     fraction = (25 if profile == W6A8_PROFILE else 18)  # bytes per 32 coefficients
     max_width = max(int(layer.in_features) for layer in (mlp.fc1, mlp.fc2))
@@ -96,7 +103,12 @@ def choose(mlp, x, options, snapshot, rows, windows):
         if free >= 128 * MIB:
             return 'up'
         return 'ordinary'
-    from .video_w6_decode import active
+    if profile == INT8_CONVROT_PROFILE:
+        from .video_int8_decode import active
+        if not active():
+            return 'pair' if free >= goal else 'ordinary'
+    else:
+        from .video_w6_decode import active
     if not active():
         return 'pair' if free >= 1024 * MIB else 'ordinary'
     if free >= goal or _graph_pair_fits(mlp, x, rows, windows):
@@ -106,7 +118,7 @@ def choose(mlp, x, options, snapshot, rows, windows):
     from ..memory.runtime_memory import request_cuda_headroom
     if options.get(CONTROLLER_KEY) is not None:
         try:
-            result = request_cuda_headroom(x.device, options, reason='w6-mlp-pair',
+            result = request_cuda_headroom(x.device, options, reason=('int8-mlp-pair' if profile == INT8_CONVROT_PROFILE else 'w6-mlp-pair'),
                                            required_free_bytes=goal, snapshot=snapshot,
                                            minimum_reclaimable_mib=0, allow_vbar_release=True)
             free = int(result['after']['free_bytes'])

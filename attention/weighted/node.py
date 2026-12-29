@@ -10,6 +10,7 @@ from . import route_pack
 from . import thin
 from .tile_bias import tile_operator
 from .admission import Session, probe, route_requirement
+from ...quantization.weight_profile import WEIGHT_PROFILE_OPTION_KEY, INT8_CONVROT_PROFILE
 
 LOG = logging.getLogger("H3WeightedSOL")
 KEY = "h3_v100_research_weighted_session"
@@ -136,6 +137,18 @@ class Readout:
         # have a different stride. Other layouts retain the larger budget.
         b.compact_pack = route_pack.verified_layout(q,k,v) and route_pack.available(
             n, q.size(1), b.prefix, b.session.budget, q.device)
+        # Short whole-projection calls can keep V as a view of the fused
+        # [token, Q|K|V] result. The mask packer sees scores, not this view.
+        # Permit timing it without crediting a smaller memory footprint or
+        # enabling the deferred-CSR kernel on an unverified stride.
+        b.single_strided = False
+        if (not b.compact_pack and b.mode == 'single' and b.session.step == 0
+                and 2 <= b.layer < 17 and q.size(1) == 56
+                and v.stride()[1:] == (128, 3*q.size(1)*128, 1)
+                and route_pack.verified_tensor(q) and route_pack.verified_tensor(k)):
+            from ...quantization.video_int8_decode import active
+            b.single_strided = active() and route_pack.available(
+                n, q.size(1), b.prefix, b.session.budget, q.device)
         b.deferred = False
         measuring = False
         def has_room(allow_reclaim):
@@ -175,6 +188,7 @@ class Readout:
 
 def attach(b,options,mode):
     b.session = options.get(KEY)
+    b.int8 = options.get(WEIGHT_PROFILE_OPTION_KEY) == INT8_CONVROT_PROFILE
     b.grid = options.get("v100_sol_h3_video_grid")
     b.prefix = int(options.get("v100_sol_attention_prefix_stop",0))
     b.layer = options.get("v100_h3_block_index")

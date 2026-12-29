@@ -285,7 +285,7 @@ def _stage_rope(rope, destination_device, pool, options=None):
         host = pool.raw_view(source.dtype, shape)
         _copy_via_host(source, destination[:, start:stop], host)
     if table is not None:
-        table.value=destination
+        table.store(destination)
         qkv_pipeline.remember(table)
     return destination
 
@@ -708,16 +708,10 @@ class DualExactAttentionState:
             _, usable, pin_limit = host.limits()
             if usable < size:
                 raise torch.cuda.OutOfMemoryError('H3 residual exceeds available host memory')
-            # Charge head staging separately. A pageable slot stays pageable
-            # for this sample; avoid a fresh pin allocation when RAM is tight.
-            # A new large pinned allocation can round up to the next power
-            # of two. Only the logical bytes are credited on revalidation.
-            # Keep an allowance for the workspace acquired before Norm1.
             if backup is None:
-                padding = (1 << (size - 1).bit_length()) - size
-                pin_limit = min(pin_limit, max(0, usable - padding - size) // 5)
-            pageable = ((backup is not None and not backup.is_pinned())
-                        or pin_limit < size + (160 << 20))
+                pageable = not host.fits_residual_pin(size, before_qkv=True)
+            else:
+                pageable = not backup.is_pinned() or pin_limit < size + (160 << 20)
             if pageable and backup is not None and backup.is_pinned():
                 backup = None
                 local.pending_residual = 0
@@ -727,6 +721,7 @@ class DualExactAttentionState:
                 selected,workspace,planned=acquire_workspace(self,x.device.index,x.shape[0],x.shape[1],128,options,requirements)
                 if workspace is not None:
                     requirements = planned
+                    pageable = bool(planned.get('attention_pageable_backup'))
                     break
                 if pageable or self._host_snapshot().limits()[2] >= size + (384 << 20):
                     return None
@@ -1857,6 +1852,11 @@ def dual_exact_attention_outer_sample_wrapper(executor, *args, **kwargs):
         return executor(*args, **kwargs)
     try:
         state.begin_sample()
+        if (options.get('v100_h3_weight_profile') == INT8_CONVROT_PROFILE
+                and options.get('v100_h3_qkv_resident',True)):
+            from ..quantization.fp8_shards import int8_scope
+            with int8_scope():
+                return executor(*args, **kwargs)
         return executor(*args, **kwargs)
     finally:
         if state.adaptive_budget_controller is not None:state.adaptive_budget_controller.release_history()

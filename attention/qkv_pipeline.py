@@ -4,13 +4,20 @@ import torch
 from ..multigpu import dual_staging
 from ..quantization import fp8_peer
 from ..quantization.fp8_pages import ACTIVE
-from ..quantization.weight_profile import FP8_E4M3_PROFILE
+from ..quantization.weight_profile import FP8_E4M3_PROFILE, INT8_CONVROT_PROFILE
+from contextvars import ContextVar
+
+# A separate context owns INT8 staging. Never expose an INT8 tensor to an FP8 page cache.
+INT8_PIPE = ContextVar('h3_int8_pipe', default=None)
+
+def _session():
+    return INT8_PIPE.get() or ACTIVE.get()
 
 MIB=1<<20
 
 def buffers(x,pool,options,chunk,plan,full):
-    if (x is None or ACTIVE.get() is None or plan is None or not options.get('v100_h3_qkv_pipe',True)
-            or options.get('v100_h3_weight_profile')!=FP8_E4M3_PROFILE
+    if (x is None or _session() is None or plan is None or not options.get('v100_h3_qkv_pipe',True)
+            or options.get('v100_h3_weight_profile') not in (FP8_E4M3_PROFILE, INT8_CONVROT_PROFILE)
             or x.dtype!=torch.float16 or x.ndim!=2 or x.size(1)!=5376 or chunk<=0
             or torch.is_grad_enabled() or torch.cuda.is_current_stream_capturing()):return
     pair=dual_staging.slots(pool,x,options)
@@ -25,10 +32,19 @@ class Table:
     def __init__(self,executor,device):
         self.executor,self.device=executor,device
         self.source=self.words=self.value=None
+        self.compact=False
+        self.large=False
+
+    def store(self,value):
+        if self.compact:
+            from .rope_compact import compress
+            self.value=compress(value)
+        else:
+            self.value=value
 
     def attach(self,actor,save):
         actor._device()
-        if save:self.value=actor.items['rope']
+        if save:self.store(actor.items['rope'])
         else:actor.items['rope']=self.value
 
     def discard(self):
@@ -39,17 +55,34 @@ class Table:
         else:self.executor.submit(self.discard).result()
         self.source=self.words=None
 
+def release_table():
+    s=_session()
+    tab=getattr(s,'rope_table',None)
+    if tab is None:return False
+    s.rope_blocked=tab.source
+    tab.close()
+    s.rope_table=None
+    s.stats['rope_release']+=1
+    return True
+
 def rope(source,device,options,executor=None):
     """A different forward, layout, device or content must stage a fresh table."""
-    s=ACTIVE.get()
+    s=_session()
     if (s is None or source is None or not options.get('v100_h3_rope_reuse',True)
-            or options.get('v100_h3_weight_profile')!=FP8_E4M3_PROFILE
+            or options.get('v100_h3_weight_profile') not in (FP8_E4M3_PROFILE, INT8_CONVROT_PROFILE)
             or source.dtype!=torch.float32 or not source.is_contiguous()
-            or source.nbytes>128*MIB or torch.cuda.is_current_stream_capturing()):return None,False
+            or source.numel()>100000000 or torch.cuda.is_current_stream_capturing()):return None,False
     tab=s.rope_table
+    large=source.nbytes>128*MIB
+    if large and (source.ndim!=6 or tuple(source.shape[2:])!=(1,48,2,2)
+                  or source.shape[0]!=1):return None,False
+    blocked=getattr(s,'rope_blocked',None)
+    if tab is None and blocked is not None and blocked() is source:return None,False
     try:words=fp8_peer.signature(source)
     except torch.cuda.OutOfMemoryError:words=None
-    if words is None:return None,False
+    if words is None:
+        release_table()
+        return None,False
     key=(source.device,source.data_ptr(),source.shape,source.stride())
     if tab is not None:
         if (tab.executor is executor and tab.device==device and tab.source() is source
@@ -59,15 +92,29 @@ def rope(source,device,options,executor=None):
             return tab,True
         tab.close()
         s.rope_table=None
-    if torch.cuda.mem_get_info(device)[0]<source.nbytes+512*MIB:return None,False
+    free,total=torch.cuda.mem_get_info(device)
+    if free<source.nbytes+512*MIB:return None,False
     tab=Table(executor,device)
+    if large:
+        tab.large=True
+        # Full table is already charged by the attention plan. Retain it
+        # only with room for the next layer; otherwise use a half-size copy.
+        reserve=max(total//10,1024*MIB)
+        if free<reserve+source.nbytes or source.nbytes>total//32:return None,False
+        tab.compact=free-source.nbytes<total//3
+        if tab.compact and free<reserve+source.nbytes*3//2:return None,False
     tab.source,tab.words,tab.key=weakref.ref(source),words,key
     return tab,False
 
 def remember(tab):
-    s=ACTIVE.get()
+    s=_session()
+    if tab.value is None:
+        s.rope_blocked=tab.source
+        s.stats['rope_pack_fallback']+=1
+        return
     s.rope_table=tab
     s.stats['rope_load']+=1
+    if tab.compact:s.stats['rope_compact']+=1
 
 def project(attention,x,weight,qw,kw,rope,start,heads,chunk,outputs,first):
     from ..multigpu.dual_attention import _local_qkv_chunk
@@ -168,7 +215,7 @@ def run(executor,actor,pair,x,qweight,qw,kw,rope,heads,outputs,full,peer=None):
     finally:
         try:send.synchronize()
         finally:submit(peer.drain).result()
-    stats=ACTIVE.get().stats
+    stats=_session().stats
     stats['pipe_full' if full else 'pipe_split']+=1
     stats['pipe_tiles']+=(len(x)+rows-1)//rows
     return True

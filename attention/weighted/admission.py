@@ -211,10 +211,23 @@ def _confirm_setup(b, flash, readout, prep, valid, spans, build, has_room):
     if max(times)<=1.25*min(times):
         b.session.hot_first[b.key]=((readout+max(times))/flash,*times)
 
+def _single_layout(b):
+    return getattr(b, 'compact_pack', False) or getattr(b, 'single_strided', False)
+
+def _mid_shard(b):
+    # A mid-length split needs independent evidence on both devices. Never
+    # extend the large-grid setup correction to shorter calls.
+    return (getattr(b,'int8',False) and FIRST_HD_ENABLED and b.mode == 'shard'
+            and b.session.step == 0 and b.session.tile_bias and b.layer == 2
+            and b.depth == 50 and b.session.budget in (.0625,.25,.3125,.34375)
+            and len(b.key) == 9 and 65536 <= b.key[3] < 131072
+            and b.key[3] == b.prefix + math.prod(b.grid)
+            and b.compact_pack and not b.deferred)
+
 def _single_scope(b):
     s = b.session
     return (b.mode == 'single' and s.step == 0 and b.layer == 2 and b.depth == 50
-            and s.tile_bias and getattr(b, 'compact_pack', False)
+            and s.tile_bias and _single_layout(b)
             and b.key[1] == 56 and s.budget in (.0625, .25, .3125, .34375)
             and b.key[3]//64 - math.ceil(b.prefix/64) >= (96 if s.budget == .0625 else 128))
 
@@ -225,6 +238,23 @@ def _single_spans_ok(dense, sparse, prep, factor):
             and all(0 < t < math.inf for t in (*dense, *sparse, prep, factor))
             and max(dense) <= 1.25*min(dense) and max(sparse) <= 1.25*min(sparse)
             and all(x + prep/(2*factor) <= FIRST_HD_LIMIT*y for x,y in zip(sparse,dense)))
+
+def _confirm_single(b, dense, sparse, prep, factor, has_room, replay):
+    # A cold kernel can distort one of the two windows. Only remeasure
+    # a strong, noisy candidate. Keep the original sample for final admission.
+    if (b.key in b.session.recovered or b.session.samples.get(b.key)
+            or len(dense) != 2 or len(sparse) != 2
+            or not all(0 < t < math.inf for t in (*dense,*sparse,prep,factor))
+            or (max(dense)<=1.25*min(dense) and max(sparse)<=1.25*min(sparse))
+            or sum(sparse)+prep/factor > FIRST_HD_LIMIT*sum(dense)
+            or min(sparse)+prep/(2*factor) > FIRST_HD_LIMIT*min(dense)):
+        return False
+    from ...quantization.video_int8_decode import active
+    if not active() or not has_room(False):
+        return False
+    # No eviction or workspace growth. The fresh route is freed before
+    # production. Never count a cold Flash sample as the new baseline.
+    return replay()
 
 def probe(stock,q,k,v,b,scale,budget,*,has_room=None):
     n = q.size(2)
@@ -239,6 +269,7 @@ def probe(stock,q,k,v,b,scale,budget,*,has_room=None):
     flash = sparse = 0.
     sparse_spans = []
     single = has_room is not None and _single_scope(b)
+    mid = has_room is not None and _mid_shard(b)
     dense_spans = []
     valid = True
     for j,offset in enumerate(((full-blocks)//4,3*(full-blocks)//4)):
@@ -251,12 +282,12 @@ def probe(stock,q,k,v,b,scale,budget,*,has_room=None):
                 sparse += ms
                 sparse_spans.append(ms)
                 finite = torch.isfinite(out).all()
-                if single:
+                if single or mid:
                     finite = finite & torch.isfinite(lse).all()
                 valid = valid and bool(finite)
             else:
                 flash += ms
-                if single:
+                if single or mid:
                     dense_spans.append(ms)
             del out,lse
     factor = (n-first*64)/(2*blocks*64)
@@ -273,8 +304,31 @@ def probe(stock,q,k,v,b,scale,budget,*,has_room=None):
     estimate,valid = check_first_prep(b, flash, sparse, prep, valid, build, has_room,
                                       spans=(*sparse_spans,factor), repeat_first=repeat_first)
     _confirm_setup(b,flash,sparse,prep,valid,sparse_spans,build,has_room)
+    if mid:
+        b.mid_first_ok = (valid and _single_spans_ok(dense_spans,sparse_spans,prep,factor)
+                          and max(sparse_spans)+prep/(2*factor) <= .50*min(dense_spans))
     if single:
         b.single_first_ok = valid and _single_spans_ok(dense_spans,sparse_spans,prep,factor)
+        if valid and not b.single_first_ok:
+            def replay():
+                nonlocal valid
+                again, fresh = timed(build)
+                d, s = [], []
+                for offset in ((full-blocks)//4,3*(full-blocks)//4):
+                    lo = first+offset
+                    ms,(out,lse) = timed(lambda:stock.sol_dense_rect(q,k,v,lo*64,blocks*64,n,scale))
+                    d.append(ms)
+                    del out,lse
+                    ms,(out,lse) = timed(lambda:run_weighted_range(q,k,v,fresh,scale,first,lo,blocks))
+                    if not bool(torch.isfinite(out).all() & torch.isfinite(lse).all()):
+                        valid = False
+                        return False
+                    s.append(ms)
+                    del out,lse
+                return (0 < again < math.inf and
+                        _single_spans_ok(d,s,max(prep,again),factor) and
+                        max(s)+max(prep,again)/(2*factor) <= FIRST_HD_LIMIT*min(*d,*dense_spans))
+            b.single_first_ok = _confirm_single(b,dense_spans,sparse_spans,prep,factor,has_room,replay)
     return flash,estimate,valid
 
 # Only strong, consistent measurements qualify before the final depth band.
@@ -288,6 +342,8 @@ def first_hd_candidate(key, b, ratio):
     """Probe on the real dual shards. No extra CUDA work, eviction or waiting."""
     s = b.session
     # A peer may still be confirming. Check all rechecks at use time.
+    if getattr(b,'mid_first_ok',False) and _mid_shard(b):
+        return (0 < ratio <= .50 and key not in s.recovered and not s.prep_rechecks)
     return (_hd_scope(key,b) and key not in s.recovered and 0 < ratio <= FIRST_HD_LIMIT)
 
 def early_worthwhile(first, second):
@@ -358,7 +414,7 @@ class Session:
             return decision
         # Keep this veto local to the current shape and layout.
         if (decision is None and not self.samples.get(key) and self.tile_bias
-                and getattr(b, "compact_pack", False)
+                and _single_layout(b)
                 and len(key)==9 and key[2] in ("shard", "single")
                 and high_exact_share(key[3], key[1], key[4], self.budget)):
             return "dense_share"
@@ -367,7 +423,7 @@ class Session:
         if decision is None and band in samples:
             if band == 0 and key in self.single_first:
                 if (self.step == 0 and b.layer > 2
-                        and getattr(b,'compact_pack',False) and len(samples) == 1):
+                        and _single_layout(b) and len(samples) == 1):
                     return self._early_layer(key,b,band,has_room)
                 return "awaiting_calibration"
             if band == 0 and self._pair_ready(key,b):

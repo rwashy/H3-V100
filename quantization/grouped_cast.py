@@ -5,7 +5,7 @@ Comfy owns loading, eviction, stream synchronization and adapter execution.
 """
 import torch
 
-from .weight_profile import W6A8_PROFILE, _projection_modules, weight_profile_from_options
+from .weight_profile import INT8_CONVROT_PROFILE, WEIGHT_PROFILE_OPTION_KEY, W6A8_PROFILE, _projection_modules, weight_profile_from_options
 
 OPTION = 'v100_h3_grouped_postcast'
 DEFAULT = True
@@ -21,6 +21,9 @@ class Merge:
         # Never patch the original source or a compressed resident page.
         if getattr(dense, '_qdata', None) is not None or dense.dtype not in (torch.float16, torch.float32):
             raise RuntimeError('The Comfy weight wrapper did not receive a dense projection')
+        from . import int8_io, video_int8_decode
+        if video_int8_decode.active() and int8_io.merge(self.patch, dense):
+            return dense
         return self.patch(dense)
 
 
@@ -34,7 +37,8 @@ def compatible_functions(linear):
 
 def _local_model(patcher, options):
     from .grouped_lora import OPTION as LORA_ENABLED
-    if (weight_profile_from_options(options) != W6A8_PROFILE or not options.get(OPTION, DEFAULT)
+    int8 = options.get(WEIGHT_PROFILE_OPTION_KEY) == INT8_CONVROT_PROFILE
+    if ((not int8 and weight_profile_from_options(options) != W6A8_PROFILE) or not options.get(OPTION, DEFAULT)
             or not options.get(LORA_ENABLED, True) or options.get('prefetch_dynamic_vbars')
             or not getattr(patcher, 'patches', None) or torch.is_grad_enabled()
             or getattr(patcher, 'forced_hooks', None) or getattr(patcher, 'current_hooks', None)
@@ -50,7 +54,10 @@ def _local_model(patcher, options):
     if type(patcher) is not ModelPatcherDynamic or not patcher.is_dynamic():
         return None
     from .lora_precision import _ordinary_entries
-    from .video_w6_decode import compatible_model
+    if int8:
+        from .video_int8_decode import compatible_model
+    else:
+        from .video_w6_decode import compatible_model
     diffusion = patcher.get_model_object('diffusion_model')
     if not compatible_model(diffusion):
         return None
@@ -64,7 +71,7 @@ def _local_model(patcher, options):
                 or key in patcher.object_patches or path + 'forward' in patcher.object_patches
                 or getattr(module, 'bias', None) is not None or getattr(module, 'pre_quant_scale', None) is not None
                 or getattr(module, '_combined_linear', None) is not None
-                or getattr(module, 'quant_format', None) != 'w6a8_int8'
+                or getattr(module, 'quant_format', None) != ('int8_tensorwise' if int8 else 'w6a8_int8')
                 or getattr(module, '_forward_hooks', None) or getattr(module, '_forward_pre_hooks', None)
                 or 'forward' in vars(module) or not hasattr(module, '_forward')
                 or module.weight.dtype != torch.float32 or module.weight.device.type != 'cpu'

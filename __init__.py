@@ -5,7 +5,7 @@ from .image.image_reference_cache import install as _install_image_reference_cac
 
 _install_image_reference_cache()
 WEB_DIRECTORY = "./web"
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 NODE_CLASS_MAPPINGS = {
     "H3V100Unified": H3V100Unified,
     "H3V100VideoVAEOptimize": H3V100VideoVAEOptimize,

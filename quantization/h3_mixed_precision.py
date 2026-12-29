@@ -426,10 +426,10 @@ def _pretrim_graph_qkv(device, options, admission, output_bytes):
     if before['free_bytes'] >= target:
         return admission
     from ..memory.runtime_memory import RUNTIME_KEY
-    from .weight_profile import FP8_E4M3_PROFILE, W6A8_PROFILE, weight_profile_from_options
+    from .weight_profile import WINDOWED_VIDEO_PROFILES, WEIGHT_PROFILE_OPTION_KEY
     state = options.get(RUNTIME_KEY)
     if (not isinstance(state, dict) or state.get('qkv_graph_pretrim')
-            or weight_profile_from_options(options) not in (FP8_E4M3_PROFILE, W6A8_PROFILE)
+            or options.get(WEIGHT_PROFILE_OPTION_KEY) not in WINDOWED_VIDEO_PROFILES
             or options.get('v100_h3_image_no_audio') or options.get(REFINER_OPTION_KEY)
             or torch.is_grad_enabled() or torch.cuda.current_device() != device.index
             or torch.cuda.is_current_stream_capturing()):
@@ -631,7 +631,7 @@ def _output_scale(linear, options, tokens, audio):
     # Both consumers below project the full hidden width. A dual request may
     # have bypassed admission, lost the peer or retried on the primary. Select
     # the full-width policy locally, without changing the next layer's shards.
-    if fp8_output.w6_allowed(linear, options):
+    if fp8_output.convrot_allowed(linear, options):
         rows = tokens - sum(b - a for a, b in _projection_audio_ranges(audio, tokens))
         return fp8_output.checkpoint_scale(linear, options, video_rows=rows)
     if not options.get(fp8_output.SINGLE, False):
@@ -747,7 +747,7 @@ def _shared_readout(linear, q, options):
             or not options.get('v100_flash_attention_enabled')
             or not options.get(PROJECTION_WEIGHT_REUSE_OPTION_KEY)
             or not options.get(EXPERIMENTAL_FP16_OPTION_KEY)
-            or not (compatible or fp8_output.w6_allowed(linear, options)
+            or not (compatible or fp8_output.convrot_allowed(linear, options)
                     or (q.size(2) >= 256 and fp8_output.w6_native_allowed(linear, options)))
             or options.get(REFINER_OPTION_KEY) or options.get('v100_h3_image_no_audio')
             or not hasattr(linear, '_forward') or getattr(linear, 'pre_quant_scale', None) is not None
@@ -1070,7 +1070,7 @@ def _make_h3_block_forward(original_forward, block_index, block_count):
     from ..memory.block_lifetime import compatible, forward as lifetime_forward, tiled_w6_block, grouped_block
     from .grouped_mlp import MIN_WINDOW_ROWS
     from .fp8_residual import fp8_windows
-    from .weight_profile import WEIGHT_PROFILE_OPTION_KEY, W6A8_PROFILE
+    from .weight_profile import WEIGHT_PROFILE_OPTION_KEY, W6A8_PROFILE, INT8_CONVROT_PROFILE
     lifetime_compatible = compatible(getattr(original_forward, '__func__', original_forward))
     attention_compatible = compatible(getattr(original_forward, '__func__', original_forward), with_attention=True)
 
@@ -1098,7 +1098,9 @@ def _make_h3_block_forward(original_forward, block_index, block_count):
                     # intact and only replace either verified Comfy block signature.
                     if (active and ((attention_compatible and kwargs.keys() <= {'attention'})
                                     or (lifetime_compatible and not kwargs))
-                            and fp8_windows(x, transformer_options)):
+                            and (fp8_windows(x, transformer_options)
+                                 or (transformer_options.get(WEIGHT_PROFILE_OPTION_KEY) == INT8_CONVROT_PROFILE
+                                     and x.ndim == 2 and x.size(1) == 5376 and len(x) >= MIN_WINDOW_ROWS))):
                         from ..core.tokenwise_chunking import PATCH_MARKER
                         if getattr(self.mlp.forward, PATCH_MARKER, False):
                             # The fourth field belongs only to this block call.

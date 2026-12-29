@@ -4,6 +4,7 @@ Only live tensors supplied to the executor earn capacity credit. Graph physical
 bytes and historical peaks never count as free space. Credits die with this
 one attention call; no graph storage escapes a block allocation scope.
 """
+import sys
 import threading
 from dataclasses import replace
 import torch
@@ -111,6 +112,27 @@ def _trim_for_projection(device, options, plan, owned_bytes, elements):
     return result['performed']
 
 
+def _prefer_pageable(state, admission, size, owned_primary, owned_secondary):
+    """Recheck a new slot after real QKV allocation, before any host pin."""
+    host = admission.host
+    if sys.platform == 'win32':
+        # WDDM allocations can lower system commit headroom even when
+        # physical RAM is plentiful. Only charge the unpaid part of the plan
+        # against commit. Do not charge device reserves or live QKV twice.
+        from . import host_budget
+        live = host_budget.memory()
+        if live is None:
+            return True
+        plan = admission.attention
+        unpaid = (max(0, plan.primary_required_bytes - owned_primary)
+                  + max(0, plan.secondary_required_bytes - owned_secondary))
+        pool = state._pool.allocated_bytes if state._pool is not None else 0
+        available = min(host.available_bytes, live.available + pool,
+                        max(0, live.commit_free - unpaid) + pool)
+        host = replace(host, available_bytes=available)
+    return not host.fits_residual_pin(size, staging=admission.staging)
+
+
 def acquire(state, primary, tokens, hidden, head_dim, options, requirements):
     from .runtime_memory import request_cuda_headroom
     from ..quantization import fp8_shards
@@ -196,6 +218,7 @@ def acquire(state, primary, tokens, hidden, head_dim, options, requirements):
                 continue
             owned_bytes = sum(t.numel() * t.element_size() for t in qkv)
             secondary_bytes = secondary_owner.nbytes
+            input_bytes = 0
             def owned_snapshot(index, primary_credit=owned_bytes, secondary_credit=secondary_bytes):
                 memory = torch_device_memory(index)
                 credit = primary_credit if index == primary else secondary_credit
@@ -212,6 +235,7 @@ def acquire(state, primary, tokens, hidden, head_dim, options, requirements):
                     and -tokens * hidden * 2 <= admission.attention.secondary_margin_bytes < 0):
                 actual = state._graph_executor.submit(secondary_owner.reserve_input, hidden).result()
                 if actual:
+                    input_bytes = actual
                     def including_input(index, credit=secondary_bytes + actual, original=owned_snapshot):
                         return original(index, secondary_credit=credit)
                     runtime = DualAdaptiveAdmission(primary, secondary,
@@ -241,6 +265,17 @@ def acquire(state, primary, tokens, hidden, head_dim, options, requirements):
             if admission.enabled and _trim_for_projection(
                     device, options, admission.attention, owned_bytes, hidden * heads * head_dim):
                 # Revalidate both devices and host staging against actual free bytes.
+                admission = runtime.prepare(tokens, **req)
+            size = req.get('attention_residual_backup_bytes', 0)
+            if (size and not req.get('attention_pageable_backup')
+                    and state.active_residual_checkpoint is None
+                    and not getattr(state._transient_local, 'pending_residual', 0)
+                    and (admission.reason == 'insufficient-host-staging'
+                         or (admission.enabled and _prefer_pageable(
+                             state, admission, size, owned_bytes, secondary_bytes + input_bytes)))):
+                # Reuse both acquired shards and the fixed split. Revalidate
+                # the ordinary backup and the pinned transfer pool together.
+                req = dict(req, attention_pageable_backup=True)
                 admission = runtime.prepare(tokens, **req)
             if admission.enabled:
                 result = AcquiredQKV(qkv, secondary_owner)

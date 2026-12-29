@@ -7,7 +7,7 @@ import torch
 from torch.nn import functional as F
 
 from .video_w6_native import HeadRows, Readout, eligible as w6_native_allowed
-from .weight_profile import FP8_E4M3_PROFILE, W6A8_PROFILE, weight_profile_from_options
+from .weight_profile import INT8_CONVROT_PROFILE, WEIGHT_PROFILE_OPTION_KEY, FP8_E4M3_PROFILE, W6A8_PROFILE, weight_profile_from_options
 
 OPTION = 'v100_h3_fp8_output_projection'
 PATCHED = 'v100_h3_patched_output_weights'
@@ -51,14 +51,14 @@ class MergedScale:
 
 @dataclass(frozen=True)
 class W6Readout(MergedScale):
-    """Dispatch token for dense W6 shard preparation. No FP8 source or LoRA factors."""
+    """Dispatch token for dense ConvRot shard preparation. No FP8 source or LoRA factors."""
     value: float = 1.
 
 
 def _w6_merged(linear, options):
     """Never replace an unpatched checkpoint's native activation/weight path."""
     if getattr(linear, 'weight_function', None):
-        # w6_allowed has already verified that this is our single local wrapper.
+        # convrot_allowed has already verified that this is our single local wrapper.
         return True
     if getattr(linear, 'weight_lowvram_function', None) is None:
         return False
@@ -66,11 +66,16 @@ def _w6_merged(linear, options):
     return _policy(linear, torch.float32, torch.device('cuda'), options) in ('pinned', 'direct')
 
 
-def w6_allowed(linear, options):
+def convrot_allowed(linear, options):
+    """Use the effective dense matrix only. Never treat INT8 bytes as W6 or FP8."""
+    int8 = options.get(WEIGHT_PROFILE_OPTION_KEY) == INT8_CONVROT_PROFILE
     from .grouped_cast import compatible_functions
-    return (weight_profile_from_options(options) == W6A8_PROFILE
-            and options.get('v100_h3_w6_shared_readout', True)
-            and getattr(linear, 'quant_format', None) == 'w6a8_int8'
+    return (((int8 and getattr(linear, 'quant_format', None) == 'int8_tensorwise'
+              and getattr(linear, 'comfy_force_cast_weights', False)
+              and hasattr(linear, '_forward'))
+             or (weight_profile_from_options(options) == W6A8_PROFILE
+                 and options.get('v100_h3_w6_shared_readout', True)
+                 and getattr(linear, 'quant_format', None) == 'w6a8_int8'))
             and getattr(linear, 'bias', None) is None
             and getattr(linear, 'pre_quant_scale', None) is None
             and getattr(linear, '_combined_linear', None) is None
@@ -82,7 +87,7 @@ def w6_allowed(linear, options):
             and not options.get('v100_h3_token_refiner_attention') and not torch.is_grad_enabled()
             and not torch.nn.modules.module._global_forward_hooks
             and not torch.nn.modules.module._global_forward_pre_hooks
-            and _w6_merged(linear, options))
+            and (int8 or _w6_merged(linear, options)))
 
 
 @dataclass(frozen=True)
@@ -230,8 +235,9 @@ def graph_projection_hint(options, elements):
 
 
 def checkpoint_scale(linear, options, *, video_rows=0):
-    if (video_rows >= 1024 and options.get('v100_h3_w6_fast_readout', True)
-            and w6_allowed(linear, options) and not torch.backends.cuda.matmul.allow_fp16_accumulation):
+    if (video_rows >= 1024 and (options.get(WEIGHT_PROFILE_OPTION_KEY) == INT8_CONVROT_PROFILE
+                               or options.get('v100_h3_w6_fast_readout', True))
+            and convrot_allowed(linear, options) and not torch.backends.cuda.matmul.allow_fp16_accumulation):
         return W6Readout()
     merged = bool(options.get(PATCHED) and options.get(MERGED))
     if (not _projection_enabled(options)

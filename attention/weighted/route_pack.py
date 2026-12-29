@@ -47,9 +47,12 @@ def available(tokens, heads, prefix, budget, device):
             and torch.cuda.get_device_capability(device) == (7, 0) and _load() is not None)
 
 
+def verified_tensor(t):
+    return t.is_contiguous() or (t.stride(-1)==1 and t.stride(1)==128
+                                 and t.stride(2)==t.size(1)*128)
+
 def verified_layout(q,k,v):
-    return all(t.is_contiguous() or (t.stride(-1)==1 and t.stride(1)==128
-               and t.stride(2)==t.size(1)*128) for t in (q,k,v))
+    return verified_tensor(q) and verified_tensor(k) and verified_tensor(v)
 
 
 def buffers(q, blocks):

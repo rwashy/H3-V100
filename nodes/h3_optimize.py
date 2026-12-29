@@ -136,7 +136,7 @@ class H3V100Unified:
             "gpu_mode": (GPU_MODES, {"default": "Auto", "tooltip":
                 "Auto detects a second V100. Single uses the Comfy primary. Dual requires a valid second GPU. Per-layer memory and cost checks stay active."}),
             "sol_mode": (SOL_MODES, {"default": "Off", "tooltip":
-                "FP8/W6A8 video. Off uses optimized Flash. Ultra Fast 6.25% (experimental preview, lower detail), Speed 25%, Balanced 31.25%, Quality 34.375%. Weighted SOL uses Spark and falls back to Flash."}),
+                "FP8/W6A8/INT8 ConvRot video. Off uses optimized Flash. Ultra Fast 6.25% (experimental preview, lower detail), Speed 25%, Balanced 31.25%, Quality 34.375%. Weighted SOL uses Spark and falls back to Flash."}),
             "easycache_mode": (CACHE_MODES, {"default": "Off", "tooltip":
                 "Video only. A cache hit skips the model evaluation for either attention mode."}),
         }, "optional": {
@@ -186,6 +186,14 @@ class H3V100Unified:
         configured_options[CONTROLLER_KEY] = dynamic_vbar_controller
         configured_options[WEIGHT_PROFILE_OPTION_KEY] = weight_profile
         install_runtime_memory_policy(configured_options, soft_free_floor_mib=CACHE_TRIM_THRESHOLD_MIB, hard_free_floor_mib=512, minimum_reclaimable_mib=512, cooldown_checks=12)
+        if weight_profile == INT8_CONVROT_PROFILE:
+            from comfy.patcher_extension import WrappersMP
+            from ..quantization.video_int8_decode import BACKEND, compatible_model, video_decode_wrapper
+            if compatible_model(diffusion_model):
+                configured.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, BACKEND, video_decode_wrapper)
+            if not dual_gpu:
+                from ..quantization.fp8_residual import install_final_windows
+                install_final_windows(configured, diffusion_model)
         if weight_profile == W6A8_PROFILE:
             from comfy.patcher_extension import WrappersMP
             from ..quantization.video_w6_decode import BACKEND, compatible_model, video_decode_wrapper
@@ -237,12 +245,12 @@ class H3V100Unified:
         optimized = mark_phase_managed(optimized)
         if bool(dual_gpu):
             optimized = _patch_model_for_dual_attention(optimized, str(dual_gpu_secondary))
-        if weight_profile == W6A8_PROFILE:
+        if weight_profile in (W6A8_PROFILE, INT8_CONVROT_PROFILE):
             from ..quantization.grouped_cast import OPTION as POSTCAST, sample
             optimized.add_wrapper_with_key(WrappersMP.OUTER_SAMPLE, POSTCAST, sample)
         if sol_mode != "Off":
             if weight_profile not in WINDOWED_VIDEO_PROFILES:
-                LOG.warning("Weighted SOL requires FP8 or W6A8 video. Keeping optimized Flash.")
+                LOG.warning("Weighted SOL requires a supported H3 video model. Keeping optimized Flash.")
             else:
                 try:
                     from ..attention.weighted.node import patch_weighted

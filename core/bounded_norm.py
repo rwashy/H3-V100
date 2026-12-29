@@ -199,8 +199,8 @@ def _allow_graph_retry(options, x):
     if (options.get('v100_h3_patched_output_weights')
             and not options.get('v100_h3_dual_exact_attention_state')):
         return True
-    from ..quantization.weight_profile import FP8_E4M3_PROFILE, weight_profile_from_options
-    return (weight_profile_from_options(options) == FP8_E4M3_PROFILE
+    from ..quantization.weight_profile import FP8_E4M3_PROFILE, INT8_CONVROT_PROFILE, WEIGHT_PROFILE_OPTION_KEY
+    return (options.get(WEIGHT_PROFILE_OPTION_KEY) in (FP8_E4M3_PROFILE, INT8_CONVROT_PROFILE)
             and x.size(1) == 5376 and x.size(0) <= 8448
             and torch.cuda.current_device() == x.device.index
             and not torch.cuda.is_current_stream_capturing())

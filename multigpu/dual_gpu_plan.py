@@ -26,6 +26,17 @@ class HostMemory:
         usable = max(0, self.available_bytes - reserve)
         return reserve, usable, min(int(self.total_bytes * 0.08), int(usable * 0.2))
 
+    def fits_residual_pin(self, size, *, before_qkv=False, staging=None):
+        # A fresh PyTorch pinned slot can occupy a whole power-of-two bin.
+        # The next admission credits the live payload, never the padding.
+        bucket = 1 << (size - 1).bit_length()
+        cost = bucket if before_qkv else bucket - size
+        projected = HostMemory(self.total_bytes, max(0, self.available_bytes - cost), self.reserve_bytes)
+        # The chosen split may need more than the initial 160 MiB floor.
+        # Keep its negotiated transfer window and slot count intact.
+        required = max(size + 160 * MIB, staging.required_bytes if staging else 0)
+        return projected.limits()[2] >= required
+
 @dataclass(frozen=True)
 class ParallelPlan:
     enabled: bool

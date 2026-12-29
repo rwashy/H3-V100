@@ -55,4 +55,4 @@ and H3 integration are not the upstream Sol-Engine or EasyCache distributions;
 these references acknowledge the methods, not a claim that the underlying
 algorithms were invented by this project.
 
-See the v3.0.0 source archive on the GitHub Releases page and BUILD.md in that archive for build instructions.
+See the v3.1.0 source archive on the GitHub Releases page and BUILD.md in that archive for build instructions.
